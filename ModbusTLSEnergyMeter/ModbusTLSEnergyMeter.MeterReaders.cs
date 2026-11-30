@@ -36,6 +36,7 @@ using cloud.charging.open.protocols.WWCP.Node.Streams;
 using cloud.charging.open.protocols.WWCP.Node.Logins;
 using cloud.charging.open.protocols.WWCP.Node.Certificates;
 using cloud.charging.open.protocols.WWCP.Node.Connections;
+using cloud.charging.open.protocols.WWCP.Node.Configuration;
 using cloud.charging.open.protocols.WWCP.Node.SecureShell;
 
 using cloud.charging.open.EnergyMeters.ModbusTLS.Certificates;
@@ -96,6 +97,12 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
         public static readonly NodePort              MeterReaderServerPort  = new ("The WebSocket server of Modbus");
 
         /// <summary>
+        /// The TCP port the WebSocket server of Modbus listens on, where the
+        /// section "webSocketServer" names none.
+        /// </summary>
+        public static readonly IPPort                MeterReaderServerDefaultTCPPort = IPPort.Parse(2357);
+
+        /// <summary>
         /// What the door of the WebSocket port calls the port and who comes to it.
         /// </summary>
         public static readonly WebSocketSignInWords  MeterReaderWords       = new () {
@@ -107,7 +114,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
                                                                                   InboundTags  = [ "modbus", "reader" ]
                                                                               };
 
-        private MeterReaderServerConfiguration                    readerServerSettings   = new MeterReaderServerConfiguration().Effective();
+        private MessageServerConfiguration                        readerServerSettings   = new MessageServerConfiguration().Effective(MeterReaderServerDefaultTCPPort);
         private StreamWebSocketServer?                            readerServer;
         private LoginSSHSignIns?                                  readerSSHSignIns;
 
@@ -157,7 +164,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
         /// What the WebSocket server of Modbus is configured as, with every
         /// field filled in.
         /// </summary>
-        public MeterReaderServerConfiguration  MeterReaderSettings
+        public MessageServerConfiguration      MeterReaderSettings
             => readerServerSettings;
 
         /// <summary>
@@ -269,7 +276,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
 
             var directory = Path.GetDirectoryName(Path.GetFullPath(ConfigFile.Path)) ?? ".";
 
-            readerServerSettings = (ReadTheMeterReaderServer() ?? new MeterReaderServerConfiguration()).Effective();
+            readerServerSettings = (ReadTheMeterReaderServer() ?? new MessageServerConfiguration()).Effective(MeterReaderServerDefaultTCPPort);
 
             #region The connections: what reads this meter, over Modbus only
 
@@ -372,7 +379,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
                                      ClientTrust:          ClientTrust,
                                      SignInBrake:          SignInBrake,
                                      Log:                  Log,
-                                     Authentications:      () => readerServerSettings.ClientAuthentication ?? MeterReaderServerConfiguration.DefaultClientAuthentication,
+                                     Authentications:      () => readerServerSettings.ClientAuthentication ?? MessageServerConfiguration.DefaultClientAuthentication,
                                      OverTLS:              () => readerServerTLS,
                                      ChecksRevocation:     () => readerServerSettings.CheckCertificateRevocation == true,
                                      SaysSignIns:          () => true,
@@ -389,7 +396,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
 
             readerServer = new StreamWebSocketServer(
                                readerServerSettings.Address,
-                               readerServerSettings.TCPPort ?? MeterReaderServerConfiguration.DefaultTCPPort,
+                               readerServerSettings.TCPPort ?? MeterReaderServerDefaultTCPPort,
                                [ ModbusWireNames.Subprotocol ],
                                $"OpenChargingCloud {Kind.Product} v{Version}",
                                I18NString.Create($"What reads this {NodeNoun} over Modbus"),
@@ -445,18 +452,18 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
         /// the meter starts.
         /// </summary>
         /// <exception cref="InvalidOperationException">When the section says something this meter cannot do.</exception>
-        private MeterReaderServerConfiguration? ReadTheMeterReaderServer()
+        private MessageServerConfiguration? ReadTheMeterReaderServer()
         {
 
             if (!ConfigFile.TryLoadDocument(out var document, out _) ||
-                document[MeterReaderServerConfiguration.SectionName] is not JToken section ||
+                document[MessageServerConfiguration.DefaultSectionName] is not JToken section ||
                 section.Type == JTokenType.Null)
                 return null;
 
             if (section is not JObject json)
-                throw new InvalidOperationException($"'{ConfigFile.Path}': '{MeterReaderServerConfiguration.SectionName}' must be an object: the WebSocket server of Modbus.");
+                throw new InvalidOperationException($"'{ConfigFile.Path}': '{MessageServerConfiguration.DefaultSectionName}' must be an object: the WebSocket server of Modbus.");
 
-            if (!MeterReaderServerConfiguration.TryParse(json, out var configuration, out var error))
+            if (!MessageServerConfiguration.TryParse(json, MessageServerConfiguration.DefaultSectionName, out var configuration, out var error))
                 throw new InvalidOperationException($"'{ConfigFile.Path}': {error}");
 
             return configuration;
@@ -480,7 +487,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
                 return;
             }
 
-            var wantsTLS = (readerServerSettings.ClientAuthentication ?? MeterReaderServerConfiguration.DefaultClientAuthentication).Any(authentication => authentication.IsOverTLS());
+            var wantsTLS = (readerServerSettings.ClientAuthentication ?? MessageServerConfiguration.DefaultClientAuthentication).Any(authentication => authentication.IsOverTLS());
 
             readerServerTLS = wantsTLS && MeterReaderCertificate.Choose() is not null;
 
@@ -503,7 +510,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
             catch (SocketException problem)
             {
                 throw new PortUnavailableException(
-                          readerServerSettings.TCPPort ?? MeterReaderServerConfiguration.DefaultTCPPort,
+                          readerServerSettings.TCPPort ?? MeterReaderServerDefaultTCPPort,
                           problem,
                           MeterReaderServerPort
                       );
