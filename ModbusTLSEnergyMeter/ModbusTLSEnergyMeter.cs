@@ -847,8 +847,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
 
             #region What reads this meter over a WebSocket or over SSH
 
-            // Nothing listens yet - OnListening does. See
-            // ModbusTLSEnergyMeter.MeterReaders.cs.
+            // Nothing listens yet - the node starts it, before OnListening.
+            // See ModbusTLSEnergyMeter.MeterReaders.cs.
             BuildMeterReaderServer();
 
             #endregion
@@ -913,7 +913,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
 
             Log.Notice($"Modbus/TLS is listening on {ListenAddress}:{ListenPort}.", "meter", "modbus");
 
-            return StartMeterReaderServer();
+            return Task.CompletedTask;
 
         }
 
@@ -953,10 +953,6 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
 
             // Once more on the way out, so an orderly stop loses nothing at all.
             SaveTheEnergyCounters();
-
-            // What reads this meter over a WebSocket or over SSH is let go of
-            // before Modbus/TLS stops.
-            await StopMeterReaderServer();
 
             await cts.CancelAsync();
 

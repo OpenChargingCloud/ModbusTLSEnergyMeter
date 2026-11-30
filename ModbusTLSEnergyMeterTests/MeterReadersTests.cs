@@ -60,6 +60,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
         private const UInt16           MeterMode  = 40094;
 
         private String                 directory  = "";
+        private String                 serverPfx  = "";
+        private String                 clientCA   = "";
         private ModbusTLSEnergyMeter?  meter;
 
         #endregion
@@ -90,10 +92,21 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
                 ))
             ).ToString());
 
-            var (serverPfx, clientCA) = ModbusTLSFiles(directory);
+            (serverPfx, clientCA) = ModbusTLSFiles(directory);
 
-            meter = new ModbusTLSEnergyMeter(
-                        SerialNumber:       "meter-readers",
+            meter = NewMeter();
+
+            await meter.Start();
+
+        }
+
+        /// <summary>
+        /// A meter in the test's directory, as its configuration file says - not started yet.
+        /// </summary>
+        private ModbusTLSEnergyMeter NewMeter()
+
+            => new (
+                   SerialNumber:       "meter-readers",
                         ServerPfxPath:      serverPfx,
                         ServerPfxPassword:  "test",
                         ClientCACertPath:   clientCA,
@@ -102,15 +115,11 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
                         HTTPHostname:       IPv4Address.Localhost,
                         HTTPPort:           TestPorts.Free(),
                         DataPath:           directory,
-                        ConfigFile:         new WWCPConfigFile(configuration),
+                        ConfigFile:         new WWCPConfigFile(Path.Combine(directory, WWCPConfigFile.DefaultFileName)),
                         LogKeepDays:        0,
                         LogToConsole:       false,
                         BridgeDebugLog:     false
                     );
-
-            await meter.Start();
-
-        }
 
         [TearDown]
         public async Task TearDown()
@@ -401,6 +410,84 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
                 await client.   DisposeAsync();
                 await transport.DisposeAsync();
             }
+
+        }
+
+        #endregion
+
+
+        #region AReader_IsWaitedFor_ConnectedWhileIn_AndWaitedForAgain_AlsoAfterARestart()
+
+        /// <summary>
+        /// What is written down as reading this meter over a WebSocket is said to
+        /// be waited for, connected while it is in, and waited for again once it
+        /// has left - and after a restart, when the node has said anew what
+        /// every connection is, still waited for.
+        /// </summary>
+        [Test]
+        public async Task AReader_IsWaitedFor_ConnectedWhileIn_AndWaitedForAgain_AlsoAfterARestart()
+        {
+
+            var (login, password) = AReader("ws", SunSpecRoles.ReadOnly);
+            var id                = meter!.Connections.Connections.Single(entry => entry.InboundName == login.ToString()).Id;
+
+            ConnectionStatus? StatusOf()
+                => meter!.ConnectionStates.GetValueOrDefault(id)?.Status;
+
+            Assert.That(await Until(() => StatusOf() == ConnectionStatus.Waiting), Is.True, "The reader is written down, and not waited for.");
+
+            var (client, transport) = await Connect("ws", login, password);
+
+            try
+            {
+
+                Assert.That(await client.ReadHoldingRegistersAsync(1, 40000, 2), Is.Not.Null);
+
+                Assert.Multiple(() => {
+                    Assert.That(StatusOf(),                            Is.EqualTo(ConnectionStatus.Connected));
+                    Assert.That(meter.MeterReaders.ConnectedIn,        Is.EqualTo(new[] { login.ToString() }));
+                    Assert.That(meter.MeterReaders.LoginsIn,           Is.EqualTo(new[] { login.ToString() }));
+                });
+
+            }
+            finally
+            {
+                await client.   DisposeAsync();
+                await transport.DisposeAsync();
+            }
+
+            Assert.That(await Until(() => StatusOf() == ConnectionStatus.Waiting), Is.True, "The reader left, and is not waited for again.");
+
+            await meter.Stop();
+            await meter.DisposeAsync();
+
+            meter = NewMeter();
+            await meter.Start();
+
+            Assert.That(await Until(() => StatusOf() == ConnectionStatus.Waiting), Is.True, "After a restart, the reader is not waited for.");
+
+        }
+
+        #endregion
+
+        #region (private static) Until(Condition)
+
+        private static async Task<Boolean> Until(Func<Boolean> Condition)
+        {
+
+            var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(10);
+
+            while (!Condition())
+            {
+
+                if (DateTimeOffset.UtcNow > deadline)
+                    return false;
+
+                await Task.Delay(TimeSpan.FromMilliseconds(25));
+
+            }
+
+            return true;
 
         }
 
