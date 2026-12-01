@@ -1055,6 +1055,11 @@ The key is ECDSA over P-256, made at the first start and kept in
 answer different questions, and a certificate that is reissued would leave the
 old log needing the old certificate for ever.
 
+`logs/` is below the data path, unless the meter is given a `LogPath` of its
+own - the command line gives it the directory systemd made for the service's
+logs, `/var/log/modbustlsenergymeter`, where the meter runs under systemd and
+`--data` is not given. The log files, the log book and its key all go there.
+
 Checking it is one question, asked deliberately: `GET /api/v1/logs/verify`, the
 **Check the log** button on the Metrological log page, or `--verify-log` on the
 command line. Three things are checked per line, and they catch different things - the

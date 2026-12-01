@@ -117,10 +117,11 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
         #endregion
 
 
-        #region (helper) Meter(LogKeepDays, Now)
+        #region (helper) Meter(LogKeepDays, Now, LogPath = null)
 
         private ModbusTLSEnergyMeter Meter(Int32           LogKeepDays,
-                                           DateTimeOffset  Now)
+                                           DateTimeOffset  Now,
+                                           String?         LogPath  = null)
 
             => new (
                    SerialNumber:       "meter-log-files-001",
@@ -131,7 +132,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
                    ConfigFile:         new WWCPConfigFile(Path.Combine(directory, WWCPConfigFile.DefaultFileName)),
                    LogKeepDays:        LogKeepDays,
                    LogToConsole:       false,
-                   TimeProvider:       new FixedClock(Now)
+                   TimeProvider:       new FixedClock(Now),
+                   LogPath:            LogPath
                );
 
         #endregion
@@ -225,6 +227,35 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
                 Assert.That(result.IsIntact,             Is.True,                             result.FirstProblem);
                 Assert.That(result.Entries,              Is.GreaterThanOrEqualTo(2));
                 Assert.That(result.Head,                 Is.Not.EqualTo(headBefore),          "nothing was added to it");
+            });
+
+        }
+
+        #endregion
+
+        #region TheLogFilesAndTheLogBook_GoWhereTheyAreAsked()
+
+        /// <summary>
+        /// Asked for another directory - what systemd made for the service's
+        /// logs -, the log files and the log book go there, and nothing of them
+        /// below the data path.
+        /// </summary>
+        [Test]
+        public async Task TheLogFilesAndTheLogBook_GoWhereTheyAreAsked()
+        {
+
+            var elsewhere = Path.Combine(directory, "var-log-meter");
+
+            await using var meter = Meter(LogKeepDays: 7, Now: DateTimeOffset.UtcNow, LogPath: elsewhere);
+
+            meter.Log.Metrological(LogLevel.Notice, "Written where systemd keeps the logs.", "meter");
+
+            Assert.Multiple(() => {
+                Assert.That(meter.LogPath,                Is.EqualTo(Path.GetFullPath(elsewhere)));
+                Assert.That(meter.MetrologicalLog!.Path,  Is.EqualTo(Path.GetFullPath(elsewhere)));
+                Assert.That(meter.MetrologicalLog.Verify().IsIntact,  Is.True);
+                Assert.That(Directory.Exists(Path.Combine(directory, "data", ModbusTLSEnergyMeter.LogDirectoryName)),
+                            Is.False, "something was written below the data path all the same");
             });
 
         }

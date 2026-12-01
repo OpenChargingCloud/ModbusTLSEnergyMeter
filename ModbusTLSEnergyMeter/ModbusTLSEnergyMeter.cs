@@ -417,6 +417,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
                          String?        DataPath,
                          String?        CertificatesPath,
                          Int32?         LogKeepDays,
+                         String?        LogPath,
                          Boolean        HTTPS,
                          TimeProvider?  TimeProvider)
             {
@@ -428,9 +429,10 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
                 // The log files and the log book in the directory the signed log
                 // always was in, so that the log book carries on its chain: the
                 // first line written as a node points back at the last one
-                // written before.
+                // written before. Elsewhere only where asked to - under systemd,
+                // the directory it made for the service's logs.
                 this.LogPath           = this.LogKeepDays > 0
-                                             ? Path.Combine(this.DataPath, LogDirectoryName)
+                                             ? Path.GetFullPath(LogPath ?? Path.Combine(this.DataPath, LogDirectoryName))
                                              : null;
 
                 // The accounts under the name every node gives them. The meter's
@@ -499,6 +501,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
         /// <param name="BridgeDebugLog">Whether what the libraries below write with DebugX ends up in the log.</param>
         /// <param name="TimeProvider">Where this meter reads the time; the system clock by default.</param>
         /// <param name="SSH">What the program says about serving the command line over SSH; nothing by default - see SSHSettings.</param>
+        /// <param name="LogPath">Where the log files and the log book are written (default: logs/ below the data path) - under systemd, the directory it made for the service's logs.</param>
         public ModbusTLSEnergyMeter(String                 SerialNumber,
                                     String                 ServerPfxPath,
                                     String?                ServerPfxPassword,
@@ -527,9 +530,10 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
                                     LogLevel               ConsoleLogLevel      = LogLevel.Info,
                                     Boolean                BridgeDebugLog       = true,
                                     TimeProvider?          TimeProvider         = null,
-                                    SSHSettings?           SSH                  = null)
+                                    SSHSettings?           SSH                  = null,
+                                    String?                LogPath              = null)
 
-            : this(new Setup(SerialNumber, DataPath, CertificatesPath, LogKeepDays, HTTPS, TimeProvider),
+            : this(new Setup(SerialNumber, DataPath, CertificatesPath, LogKeepDays, LogPath, HTTPS, TimeProvider),
                    SerialNumber, ServerPfxPath, ServerPfxPassword, ClientCACertPath,
                    ListenAddress, ListenPort, HandshakeTimeout, IdleTimeout, WriteTimeout, MeterMode, SimulatedDayLength,
                    HTTPHostname, HTTPPort, MeterAPIPath, Frontend, HTTPS,
