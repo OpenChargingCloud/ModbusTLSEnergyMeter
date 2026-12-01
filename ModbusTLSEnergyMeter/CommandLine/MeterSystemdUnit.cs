@@ -20,6 +20,7 @@
 using org.GraphDefined.Vanaheimr.Hermod;
 
 using cloud.charging.open.protocols.WWCP.Node.CommandLine;
+using cloud.charging.open.protocols.WWCP.Node.Configuration;
 using cloud.charging.open.protocols.WWCP.Node.SecureShell;
 using cloud.charging.open.protocols.WWCP.Node.Systemd;
 
@@ -133,12 +134,14 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.CommandLine
         /// <param name="NoSSH">Whether SSH is switched off (--no-ssh).</param>
         /// <param name="AnyAddress">Whether the meter listens on every address (--any).</param>
         /// <param name="ListenAddress">The one address of Modbus/TLS (--listen), where given.</param>
-        public static String SocketOf(IPPort                     ModbusPort,
-                                      IPPort?                    HTTPPort,
-                                      IPPort?                    SSHPort,
-                                      Boolean                    NoSSH,
-                                      Boolean                    AnyAddress,
-                                      System.Net.IPAddress?      ListenAddress  = null)
+        /// <param name="MeterReaders">The "webSocketServer" section of the meter's configuration file, where it has one: the port of what reads the meter, held as well where the section switches it on.</param>
+        public static String SocketOf(IPPort                       ModbusPort,
+                                      IPPort?                      HTTPPort,
+                                      IPPort?                      SSHPort,
+                                      Boolean                      NoSSH,
+                                      Boolean                      AnyAddress,
+                                      System.Net.IPAddress?        ListenAddress  = null,
+                                      MessageServerConfiguration?  MeterReaders   = null)
         {
 
             var httpPort  = HTTPPort ?? ModbusTLSEnergyMeter.DefaultHTTPPort;
@@ -151,10 +154,61 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.CommandLine
                                       ? $"ListenStream=[{ListenAddress}]:{ModbusPort}"
                                       : $"ListenStream={ListenAddress}:{ModbusPort}";
 
+            var readersOn = MeterReadersListenOf(MeterReaders);
+
             return SystemdUnit.SocketOf(Usage,
                                         [ modbusOn is null ? ModbusPort : null, httpPort, sshPort ],
                                         AnyAddress,
-                                        modbusOn is null ? null : [ modbusOn ]);
+                                        [ .. modbusOn  is null ? Array.Empty<String>() : [ modbusOn ],
+                                          .. readersOn is null ? Array.Empty<String>() : [ ReadersComment, readersOn ] ]);
+
+        }
+
+
+        /// <summary>
+        /// The configuration file of the meter the unit starts: the one --config
+        /// names, or the one in the state directory systemd makes for it,
+        /// /var/lib/modbustlsenergymeter/configuration.json - as a path of the
+        /// machine the unit is for.
+        /// </summary>
+        /// <param name="ConfigFile">What --config names, where given.</param>
+        public static String ConfigFileOf(String? ConfigFile)
+
+            => ConfigFile
+                   ?? $"/var/lib/{SystemdUnit.NameOf(Usage)}/{WWCPConfigFile.DefaultFileName}";
+
+
+        /// <summary>
+        /// The line of the .socket unit that says the port of what reads the
+        /// meter, above the port's own line.
+        /// </summary>
+        public const String ReadersComment = $"# what reads the meter: the \"{MessageServerConfiguration.DefaultSectionName}\" of its configuration file";
+
+
+        /// <summary>
+        /// The ListenStream= of the WebSocket server of what reads the meter,
+        /// as its section has it: its port - 2357 where it names none - on its
+        /// address, 0.0.0.0 where it names none, as the meter binds it; null
+        /// where there is no section or it does not switch the server on.
+        /// </summary>
+        /// <remarks>
+        /// HTTP/3 on the UDP port of the same number is not among them: the
+        /// meter opens that itself.
+        /// </remarks>
+        /// <param name="MeterReaders">The "webSocketServer" section of the configuration file.</param>
+        public static String? MeterReadersListenOf(MessageServerConfiguration? MeterReaders)
+        {
+
+            if (MeterReaders?.IsEnabled != true)
+                return null;
+
+            var effective  = MeterReaders.Effective(ModbusTLSEnergyMeter.MeterReaderServerDefaultTCPPort);
+            var address    = effective.Address!.Value.ToDotNet();
+            var port       = effective.TCPPort!.Value;
+
+            return address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+                       ? $"ListenStream=[{address}]:{port}"
+                       : $"ListenStream={address}:{port}";
 
         }
 

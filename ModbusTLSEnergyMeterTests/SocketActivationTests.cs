@@ -18,8 +18,11 @@
 #region Usings
 
 using System.Net.Sockets;
+using System.Text;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+
+using Newtonsoft.Json.Linq;
 
 using NUnit.Framework;
 
@@ -188,15 +191,179 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
         #endregion
 
 
-        #region (helper) Started(Socket, ModbusPort, SerialNumber)
+        #region AMeterStartedBySystemd_AcceptsWhatReadsItOnTheSocketItWasHanded()
+
+        /// <summary>
+        /// Where its configuration file switches the WebSocket server of what
+        /// reads the meter on, and systemd hands over a socket on that port as
+        /// well - as the unit --systemd-socket writes then has it -, the meter
+        /// takes that one too: it answers on it, says so, and no socket is left
+        /// that no listener took.
+        /// </summary>
+        [Test]
+        public async Task AMeterStartedBySystemd_AcceptsWhatReadsItOnTheSocketItWasHanded()
+        {
+
+            using var modbus   = Listening();
+            using var readers  = Listening();
+
+            var readersPort    = ((System.Net.IPEndPoint) readers.LocalEndPoint!).Port;
+
+            var meter          = await Started(modbus,
+                                               IPPort.Parse(((System.Net.IPEndPoint) modbus.LocalEndPoint!).Port),
+                                               "meter-socket-readers",
+                                               new JObject(
+                                                   new JProperty(MessageServerConfiguration.DefaultSectionName, new JObject(
+                                                       new JProperty("enabled",               true),
+                                                       new JProperty("address",               "127.0.0.1"),
+                                                       new JProperty("port",                  readersPort),
+                                                       new JProperty("clientAuthentication",  new JArray("httpAuthWithoutTLS"))
+                                                   ))
+                                               ),
+                                               readers);
+
+            var systemd        = meter.Log.Recent(200, Tag: "systemd").Select(entry => entry.Message).ToArray();
+
+            // An HTTP request on the readers' socket: whatever the answer, it
+            // is the meter's - nobody else accepts on that socket.
+            using var client   = new TcpClient();
+            await client.ConnectAsync(NetIPAddress.Loopback, readersPort);
+
+            var stream         = client.GetStream();
+            await stream.WriteAsync(Encoding.ASCII.GetBytes($"GET / HTTP/1.1\r\nHost: 127.0.0.1:{readersPort}\r\nConnection: close\r\n\r\n"));
+
+            var buffer         = new Byte[64];
+            using var timeout  = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var read           = await stream.ReadAsync(buffer, timeout.Token);
+
+            Assert.Multiple(() => {
+                Assert.That(systemd.Count(message => message.Contains("accepts on the socket systemd handed over", StringComparison.Ordinal)),
+                            Is.EqualTo(2),
+                            $"Not both sockets were said to be taken: {String.Join(" | ", systemd)}");
+                Assert.That(systemd.Any(message => message.StartsWith("The WebSocket server of", StringComparison.Ordinal) &&
+                                                   message.Contains($":{readersPort}", StringComparison.Ordinal)),
+                            Is.True,
+                            $"The readers' server did not say it took its socket: {String.Join(" | ", systemd)}");
+                Assert.That(systemd.Any(message => message.Contains("nobody is accepted on it", StringComparison.Ordinal)),
+                            Is.False,
+                            "A socket was said to be taken by no listener.");
+                Assert.That(Encoding.ASCII.GetString(buffer, 0, read), Does.StartWith("HTTP/1.1 "),
+                            "Nothing answered HTTP on the readers' socket.");
+            });
+
+            // Let go of before the sockets are closed - systemd closes them
+            // never -, the meter leaves both of them open and listening.
+            made.Remove(meter);
+            await meter.DisposeAsync();
+
+            Assert.Multiple(() => {
+                foreach (var (socket, name) in new[] { (modbus, "Modbus/TLS"), (readers, "the readers'") })
+                {
+                    Assert.That(socket.SafeHandle.IsClosed, Is.False, $"The meter closed {name} socket systemd handed over.");
+                    Assert.That(socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.AcceptConnection), Is.Not.EqualTo(0),
+                                $"{name} socket no longer listens.");
+                }
+            });
+
+        }
+
+        #endregion
+
+        #region TheSocketUnit_HoldsThePortOfWhatReadsTheMeter_WhereTheConfigurationSwitchesItOn()
+
+        /// <summary>
+        /// The "webSocketServer" section of the configuration file, read as the
+        /// meter reads it, and what --systemd-socket makes of it: no port where
+        /// there is no file, no section or the section does not switch the
+        /// server on; 2357 on 0.0.0.0 where it names neither; its address and
+        /// port where it names them, IPv6 in brackets; a section that is no
+        /// object refused. The unit says the port after the meter's own.
+        /// </summary>
+        [Test]
+        public void TheSocketUnit_HoldsThePortOfWhatReadsTheMeter_WhereTheConfigurationSwitchesItOn()
+        {
+
+            String? ListenOf(JToken? Section)
+            {
+
+                var file = new WWCPConfigFile(Path.Combine(workingDirectory!, Guid.NewGuid().ToString("N")[..8] + ".json"));
+
+                if (Section is not null)
+                    File.WriteAllText(file.Path, new JObject(new JProperty(MessageServerConfiguration.DefaultSectionName, Section)).ToString());
+
+                Assert.That(ModbusTLSEnergyMeter.TryReadMeterReaderServer(file, out var configuration, out var error), Is.True, error);
+
+                return MeterSystemdUnit.MeterReadersListenOf(configuration);
+
+            }
+
+            var refusedFile  = new WWCPConfigFile(Path.Combine(workingDirectory!, "refused.json"));
+            File.WriteAllText(refusedFile.Path, new JObject(new JProperty(MessageServerConfiguration.DefaultSectionName, 7)).ToString());
+
+            var refused      = ModbusTLSEnergyMeter.TryReadMeterReaderServer(refusedFile, out _, out var refusedBecause);
+
+            var unit         = MeterSystemdUnit.SocketOf(IPPort.Parse(802), IPPort.Parse(8080), null, NoSSH: true, AnyAddress: true,
+                                                         MeterReaders: new MessageServerConfiguration(Enabled: true));
+            var none         = MeterSystemdUnit.SocketOf(IPPort.Parse(802), IPPort.Parse(8080), null, NoSSH: true, AnyAddress: true,
+                                                         MeterReaders: new MessageServerConfiguration(Enabled: false));
+
+            Assert.Multiple(() => {
+
+                Assert.That(ListenOf(null),                                                       Is.Null);
+                Assert.That(ListenOf(new JObject(new JProperty("port", 4000))),                   Is.Null);
+                Assert.That(ListenOf(new JObject(new JProperty("enabled", false))),               Is.Null);
+                Assert.That(ListenOf(new JObject(new JProperty("enabled", true))),                Is.EqualTo($"ListenStream=0.0.0.0:{ModbusTLSEnergyMeter.MeterReaderServerDefaultTCPPort}"));
+                Assert.That(ListenOf(new JObject(new JProperty("enabled", true),
+                                                 new JProperty("address", "192.168.7.20"),
+                                                 new JProperty("port",    4000))),                Is.EqualTo("ListenStream=192.168.7.20:4000"));
+                Assert.That(ListenOf(new JObject(new JProperty("enabled", true),
+                                                 new JProperty("address", "::1"),
+                                                 new JProperty("port",    4000))),                Is.EqualTo("ListenStream=[::1]:4000"));
+
+                Assert.That(refused,         Is.False);
+                Assert.That(refusedBecause,  Does.Contain("must be an object"));
+
+                Assert.That(unit, Does.Contain($"\n[Socket]\nListenStream=802\nListenStream=8080\n{MeterSystemdUnit.ReadersComment}\n" +
+                                               $"ListenStream=0.0.0.0:{ModbusTLSEnergyMeter.MeterReaderServerDefaultTCPPort}\nBindIPv6Only=both\n"));
+                Assert.That(none, Does.Contain("\n[Socket]\nListenStream=802\nListenStream=8080\nBindIPv6Only=both\n"));
+
+            });
+
+        }
+
+        #endregion
+
+
+        #region (helper) Listening()
+
+        /// <summary>
+        /// A socket listening on a free port of 127.0.0.1, as systemd holds one.
+        /// </summary>
+        private static Socket Listening()
+        {
+
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            socket.Bind(new System.Net.IPEndPoint(NetIPAddress.Loopback, 0));
+            socket.Listen();
+
+            return socket;
+
+        }
+
+        #endregion
+
+        #region (helper) Started(Socket, ModbusPort, SerialNumber, Configuration = null, params MoreSockets)
 
         /// <summary>
         /// A meter whose Modbus/TLS port is the given socket's, handed that
-        /// socket as systemd hands it over, and started.
+        /// socket - and the more ones - as systemd hands them over, with the
+        /// given configuration file, and started.
         /// </summary>
-        private async Task<ModbusTLSEnergyMeter> Started(Socket  Socket,
-                                                         IPPort  ModbusPort,
-                                                         String  SerialNumber)
+        private async Task<ModbusTLSEnergyMeter> Started(Socket           Socket,
+                                                         IPPort           ModbusPort,
+                                                         String           SerialNumber,
+                                                         JObject?         Configuration  = null,
+                                                         params Socket[]  MoreSockets)
         {
 
             var meter = await TestPorts.StartedOnFreshPorts(() => {
@@ -204,6 +371,9 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
                 var here  = Path.Combine(workingDirectory!, Guid.NewGuid().ToString("N")[..8]);
 
                 Directory.CreateDirectory(here);
+
+                if (Configuration is not null)
+                    File.WriteAllText(Path.Combine(here, WWCPConfigFile.DefaultFileName), Configuration.ToString());
 
                 var fresh = new ModbusTLSEnergyMeter(
                                 SerialNumber:       SerialNumber,
@@ -219,7 +389,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
                                 LogToConsole:       false
                             );
 
-                fresh.HandedOverSockets = new SystemdSockets([ new HandedOverSocket("modbustlsenergymeter.socket", Socket) ]);
+                fresh.HandedOverSockets = new SystemdSockets([ .. new[] { Socket }.Concat(MoreSockets).
+                                                                      Select(socket => new HandedOverSocket("modbustlsenergymeter.socket", socket)) ]);
 
                 return fresh;
 

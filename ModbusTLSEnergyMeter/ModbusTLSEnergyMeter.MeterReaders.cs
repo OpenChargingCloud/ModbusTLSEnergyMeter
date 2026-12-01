@@ -342,18 +342,60 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
         private MessageServerConfiguration? ReadTheMeterReaderServer()
         {
 
-            if (!ConfigFile.TryLoadDocument(out var document, out _) ||
-                document[MessageServerConfiguration.DefaultSectionName] is not JToken section ||
-                section.Type == JTokenType.Null)
+            // A file that cannot be read is said where the rest of the
+            // configuration is read; the server is then what no section makes it.
+            if (!ConfigFile.TryLoadDocument(out _, out _))
                 return null;
 
-            if (section is not JObject json)
-                throw new InvalidOperationException($"'{ConfigFile.Path}': '{MessageServerConfiguration.DefaultSectionName}' must be an object: the WebSocket server of Modbus.");
-
-            if (!MessageServerConfiguration.TryParse(json, MessageServerConfiguration.DefaultSectionName, out var configuration, out var error))
-                throw new InvalidOperationException($"'{ConfigFile.Path}': {error}");
+            if (!TryReadMeterReaderServer(ConfigFile, out var configuration, out var error))
+                throw new InvalidOperationException(error);
 
             return configuration;
+
+        }
+
+        #endregion
+
+        #region (static) TryReadMeterReaderServer(ConfigFile, out Configuration, out Error)
+
+        /// <summary>
+        /// The "webSocketServer" section of the given configuration file: the
+        /// WebSocket server of what reads the meter - null where the file or
+        /// the section is not there. --systemd-socket reads it as the meter
+        /// does when it starts, so that systemd holds its port as well.
+        /// </summary>
+        /// <param name="ConfigFile">The configuration file.</param>
+        /// <param name="Configuration">The section, where there is one.</param>
+        /// <param name="Error">Why the file or the section is not one the meter can start with.</param>
+        public static Boolean TryReadMeterReaderServer(WWCPConfigFile                    ConfigFile,
+                                                       out MessageServerConfiguration?  Configuration,
+                                                       [NotNullWhen(false)] out String?  Error)
+        {
+
+            Configuration  = null;
+            Error          = null;
+
+            if (!ConfigFile.TryLoadDocument(out var document, out Error))
+                return false;
+
+            if (document[MessageServerConfiguration.DefaultSectionName] is not JToken section ||
+                section.Type == JTokenType.Null)
+                return true;
+
+            if (section is not JObject json)
+            {
+                Error = $"'{ConfigFile.Path}': '{MessageServerConfiguration.DefaultSectionName}' must be an object: the WebSocket server of Modbus.";
+                return false;
+            }
+
+            if (!MessageServerConfiguration.TryParse(json, MessageServerConfiguration.DefaultSectionName, out var configuration, out var error))
+            {
+                Error = $"'{ConfigFile.Path}': {error}";
+                return false;
+            }
+
+            Configuration = configuration;
+            return true;
 
         }
 
