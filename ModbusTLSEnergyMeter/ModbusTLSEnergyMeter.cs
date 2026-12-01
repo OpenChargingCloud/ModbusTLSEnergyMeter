@@ -888,6 +888,11 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
         /// frontend's RunAsync(), so a Modbus port that could not be bound has
         /// already failed by the time that task comes back - and is thrown here,
         /// as the node throws for its own port, naming what the port was for.
+        ///
+        /// Where systemd handed over a socket on the Modbus/TLS port - its
+        /// .socket unit, as --systemd-socket writes it - the frontend accepts
+        /// on that one and binds nothing: 802 then wants no capability of the
+        /// service, and the socket stays open while the meter restarts.
         /// </remarks>
         protected override Task OnListening()
         {
@@ -900,6 +905,14 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
             // there yet is asked again at every connection.
             if (backends.Upstream is not null)
                 _ = backends.Locate();
+
+            var listeningOn = $"{ListenAddress}:{ListenPort}";
+
+            if (HandedOverSocketFor(ListenPort, "Modbus/TLS") is Socket handedOver)
+            {
+                frontend.ListenOn(handedOver);
+                listeningOn = handedOver.LocalEndPoint?.ToString() ?? listeningOn;
+            }
 
             runTask = frontend.RunAsync(cts.Token);
 
@@ -915,7 +928,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
 
             }
 
-            Log.Notice($"Modbus/TLS is listening on {ListenAddress}:{ListenPort}.", "meter", "modbus");
+            Log.Notice($"Modbus/TLS is listening on {listeningOn}.", "meter", "modbus");
 
             return Task.CompletedTask;
 
