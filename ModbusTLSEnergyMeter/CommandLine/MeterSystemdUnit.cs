@@ -95,7 +95,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.CommandLine
         /// <param name="SSHPort">The port of the command line over SSH (--ssh-port); the one beside the web interface's where null.</param>
         /// <param name="NoSSH">Whether SSH is switched off (--no-ssh).</param>
         /// <param name="Directories">What --data, --pki and --config name, where given: the meter writes there, and one given as an absolute path is made writable behind ProtectSystem=strict.</param>
-        /// <param name="Program">The published program the unit starts; /opt/modbustlsenergymeter/ModbusTLSEnergyMeterCLI by default.</param>
+        /// <param name="Program">The published program the unit starts; /opt/modbustlsenergymeter/ and the name of the program's assembly by default - cloud.charging.open.EnergyMeters.ModbusTLS.CLI.</param>
         public static String Of(IEnumerable<String>     Arguments,
                                 IPPort                  ModbusPort,
                                 IPPort?                 HTTPPort,
