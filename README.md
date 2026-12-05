@@ -742,7 +742,9 @@ cannot be talked out of it:
 
 The last one is 192 bits and nobody should choose it for anything new; it is
 here because the Alfen format carries a 25 byte compressed point and refuses
-everything else.
+everything else. It signs Alfen records and no OCMF documents: Chargy leaves an
+OCMF document signed with secp192r1 unverified, so the meter answers such a
+request with the algorithms that do sign OCMF.
 
 A key can be made, made the identity, and removed - never the last one, because
 a meter with no signing key can still measure and nothing it measures can be

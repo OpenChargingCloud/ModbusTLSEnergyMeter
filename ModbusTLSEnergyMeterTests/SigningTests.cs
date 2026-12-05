@@ -306,7 +306,6 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
         [TestCase("ECDSA-P384")]
         [TestCase("ECDSA-P521")]
         [TestCase("ECDSA-secp256k1")]
-        [TestCase("ECDSA-secp192r1")]
         [TestCase("Ed25519")]
         [TestCase("Ed448")]
         [TestCase("ML-DSA-44")]
@@ -325,6 +324,41 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
             Assert.That(Verify(document, key),
                         Is.EqualTo(VerificationResult.ValidSignature),
                         $"a document signed with {Algorithm} should verify");
+
+        }
+
+        #endregion
+
+        #region TheAlgorithmsOfOCMF_AreThoseTested_AndNotTheAlfenCurve()
+
+        /// <summary>
+        /// The meter offers OCMF with exactly the algorithms the test above
+        /// has Chargy verify - and not with the Alfen key's secp192r1, whose
+        /// OCMF documents Chargy leaves unverified: asked to, the writer says
+        /// so instead of writing one.
+        /// </summary>
+        [Test]
+        public void TheAlgorithmsOfOCMF_AreThoseTested_AndNotTheAlfenCurve()
+        {
+
+            var tested = typeof(SigningTests).
+                             GetMethod(nameof(EveryAlgorithm_ProducesAnOCMFDocumentChargyVerifies))!.
+                             GetCustomAttributes(typeof(TestCaseAttribute), false).
+                             Cast<TestCaseAttribute>().
+                             Select(testCase => (String) testCase.Arguments[0]!);
+
+            var store  = new MeterKeyStore(Path.Combine(workingDirectory!, "keys"));
+            var alfen  = store.Create(MeterKeyStore.AlfenAlgorithm);
+
+            Assert.Multiple(() => {
+
+                Assert.That(OCMFWriter.SigningAlgorithms,                          Is.EquivalentTo(tested));
+                Assert.That(OCMFWriter.AlgorithmFor(MeterKeyStore.AlfenAlgorithm), Is.Null);
+
+                Assert.That(() => OCMFOf(store, alfen, 1234.567m),
+                            Throws.ArgumentException.With.Message.Contains(MeterKeyStore.AlfenAlgorithm));
+
+            });
 
         }
 

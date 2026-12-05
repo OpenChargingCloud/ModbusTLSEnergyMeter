@@ -81,6 +81,11 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         /// on verifying documents signed that way because meters were built
         /// like that - but nothing new should be written with them, so there is
         /// no way to ask for one here.
+        ///
+        /// Nor is a document written with secp192r1, the curve of the Alfen
+        /// key: OCMF names ECDSA-secp192r1-SHA256, but Chargy - ChargyCore.TS
+        /// and ChargyCore.NET alike - leaves such a document unverified, so it
+        /// would prove nothing to anybody who checks it.
         /// </remarks>
         public static String? AlgorithmFor(String Algorithm)
 
@@ -89,7 +94,6 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                    "ECDSA-P384"       => "ECDSA-secp384r1-SHA384",
                    "ECDSA-P521"       => "ECDSA-secp521r1-SHA512",
                    "ECDSA-secp256k1"  => "ECDSA-secp256k1-SHA256",
-                   "ECDSA-secp192r1"  => "ECDSA-secp192r1-SHA256",
                    "Ed25519"          => "EdDSA-Ed25519",
                    "Ed448"            => "EdDSA-Ed448",
                    "ML-DSA-44"        => "ML-DSA-44",
