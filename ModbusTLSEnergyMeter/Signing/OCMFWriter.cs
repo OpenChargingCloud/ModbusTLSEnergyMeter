@@ -139,6 +139,66 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
 
         #endregion
 
+        #region MaxSignatureBytes(Algorithm)
+
+        /// <summary>
+        /// The most bytes a signature of this meter's algorithm takes, before it
+        /// is written as hex - DER for ECDSA, whose length varies by a few
+        /// bytes, so its longest.
+        /// </summary>
+        /// <exception cref="ArgumentException">For an algorithm OCMF has no name for.</exception>
+        public static Int32 MaxSignatureBytes(String Algorithm)
+
+            => Algorithm switch {
+                   "ECDSA-P256"       => 72,
+                   "ECDSA-P384"       => 104,
+                   "ECDSA-P521"       => 139,
+                   "ECDSA-secp256k1"  => 72,
+                   "Ed25519"          => 64,
+                   "Ed448"            => 114,
+                   "ML-DSA-44"        => 2420,
+                   "ML-DSA-65"        => 3309,
+                   "ML-DSA-87"        => 4627,
+                   _                  => throw new ArgumentException($"OCMF has no name for '{Algorithm}'.", nameof(Algorithm))
+               };
+
+        #endregion
+
+        #region SizeOf(Algorithm, Payload, Readings)
+
+        /// <summary>
+        /// How many bytes the document <see cref="Build"/> would make of these
+        /// at most, without signing anything.
+        /// </summary>
+        /// <remarks>
+        /// What a session asks before it takes one reading more: a document is
+        /// read over Modbus from a fixed number of registers, and one that does
+        /// not fit there is a document no charging station can read - so the
+        /// reading that would make it too long is refused while it can still be.
+        /// </remarks>
+        public static Int32 SizeOf(String                           Algorithm,
+                                   JObject                          Payload,
+                                   IEnumerable<OCMFReadingToWrite>  Readings)
+        {
+
+            var ocmfAlgorithm = AlgorithmFor(Algorithm)
+                                    ?? throw new ArgumentException($"OCMF has no name for '{Algorithm}'.", nameof(Algorithm));
+
+            var payload = (JObject) Payload.DeepClone();
+            payload["RD"] = new JArray(Readings.Select(ReadingJSON));
+
+            var signatureJSON = new JObject(
+                                    new JProperty("SD",  new String('0', 2 * MaxSignatureBytes(Algorithm))),
+                                    new JProperty("SA",  ocmfAlgorithm),
+                                    new JProperty("SE",  "hex")
+                                );
+
+            return Encoding.UTF8.GetByteCount($"OCMF|{payload.ToString(Formatting.None)}|{signatureJSON.ToString(Formatting.None)}");
+
+        }
+
+        #endregion
+
         #region Build(Keys, Key, Payload, Readings)
 
         /// <summary>

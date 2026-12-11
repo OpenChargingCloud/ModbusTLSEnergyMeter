@@ -776,7 +776,14 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
                                        backends.ImportedWh,
                                        Description,
                                        () => ClockIsSynchronised,
-                                       SaveTheEnergyCounters
+                                       SaveTheEnergyCounters,
+
+                                       // A reading at a change of the tariff
+                                       // commanded for later is taken by this
+                                       // meter's clock, with nobody waiting
+                                       // for the answer: the log says it.
+                                       taken  => this.Log.Notice (taken,  "sessions", "signing"),
+                                       missed => this.Log.Warning(missed, "sessions", "signing")
                                    );
 
             backends.SignWith(signer);
@@ -1053,6 +1060,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
                 {
 
                     StopTheTimers();
+
+                    signer.            Dispose();
 
                     frontend.OnModbusRequest    -= RecordModbusRequest;
                     frontend.OnConnectionOpened -= backends.Opened;

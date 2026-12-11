@@ -28,6 +28,90 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
 {
 
     /// <summary>
+    /// A reading a charging session took where its tariff changed, OCMF TX "T".
+    /// </summary>
+    /// <param name="Timestamp">When it was taken.</param>
+    /// <param name="Value">What the meter stood at then, in kWh.</param>
+    /// <param name="TimeSync">How far the clock could be trusted then, OCMF "S" or "I".</param>
+    /// <param name="TariffText">The tariff in force from this reading on, or null when it stays the one before.</param>
+    public sealed record TariffChangeReading(DateTimeOffset  Timestamp,
+                                             Decimal         Value,
+                                             String          TimeSync,
+                                             String?         TariffText)
+    {
+
+        #region ToJSON() / TryParse(JSON)
+
+        public JObject ToJSON()
+
+            => new (
+                   new JProperty("timestamp",   Timestamp.UtcDateTime.ToString("o")),
+                   new JProperty("value",       Value),
+                   new JProperty("unit",        "kWh"),
+                   new JProperty("timeSync",    TimeSync),
+                   new JProperty("tariffText",  TariffText)
+               );
+
+        internal static TariffChangeReading? TryParse(JToken? JSON)
+        {
+
+            if (JSON is not JObject json)
+                return null;
+
+            var value    = json["value"]?.Type is JTokenType.Integer or JTokenType.Float ? json["value"]!.Value<Decimal>() : (Decimal?) null;
+            var timeSync = json["timeSync"]?.Type == JTokenType.String ? json["timeSync"]!.Value<String>() : null;
+
+            if (value is null || timeSync is null || !MeterJSON.TryReadMoment(json["timestamp"], out var timestamp))
+                return null;
+
+            return new TariffChangeReading(
+                       timestamp,
+                       value.Value,
+                       timeSync,
+                       json["tariffText"]?.Type == JTokenType.String ? json["tariffText"]!.Value<String>() : null
+                   );
+
+        }
+
+        #endregion
+
+    }
+
+
+    /// <summary>
+    /// A reading at a change of the tariff that was commanded for a moment
+    /// still to come.
+    /// </summary>
+    /// <param name="At">When it is due.</param>
+    /// <param name="TariffText">The tariff in force from that reading on, or null when it stays the one before.</param>
+    public sealed record PendingTariffChange(DateTimeOffset  At,
+                                             String?         TariffText)
+    {
+
+        #region ToJSON() / TryParse(JSON)
+
+        public JObject ToJSON()
+
+            => new (
+                   new JProperty("at",          At.UtcDateTime.ToString("o")),
+                   new JProperty("tariffText",  TariffText)
+               );
+
+        internal static PendingTariffChange? TryParse(JToken? JSON)
+
+            => JSON is JObject json && MeterJSON.TryReadMoment(json["at"], out var at)
+                   ? new PendingTariffChange(
+                         at,
+                         json["tariffText"]?.Type == JTokenType.String ? json["tariffText"]!.Value<String>() : null
+                     )
+                   : null;
+
+        #endregion
+
+    }
+
+
+    /// <summary>
     /// A charging session this meter is measuring, from the reading it started
     /// at to the reading it ended at.
     /// </summary>
@@ -42,6 +126,14 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                                  String              KeyId,
                                  SessionParameters?  Parameters   = null)
     {
+
+        #region Data
+
+        // Replaced rather than changed, so that whoever reads it while a
+        // reading is added sees the readings before or after, never half.
+        private TariffChangeReading[]  tariffChanges  = [];
+
+        #endregion
 
         #region Properties
 
@@ -79,6 +171,49 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         public String?         IdentificationType
             => Parameters.IdentificationType;
 
+        /// <summary>
+        /// The readings taken where the tariff changed, in the order taken.
+        /// </summary>
+        public IReadOnlyList<TariffChangeReading>  TariffChanges
+            => tariffChanges;
+
+        /// <summary>
+        /// The reading at a change of the tariff commanded for later, or null.
+        /// </summary>
+        public PendingTariffChange?  Pending       { get; internal set; }
+
+        /// <summary>
+        /// The last reading of the session so far: where it began, or the last
+        /// reading at a change of the tariff.
+        /// </summary>
+        public Decimal         LastValue
+            => tariffChanges is [ .., var last ] ? last.Value : StartValue;
+
+        /// <summary>
+        /// The tariff text of the whole session as OCMF "TT" says it: the tariff
+        /// it began with, and each one a reading at a change of the tariff
+        /// brought, in order and separated by a vertical bar - the form Chargy
+        /// reads as the tariff periods of one session. Null when it began
+        /// without one.
+        /// </summary>
+        public String?         TariffTextOfAllPeriods
+            => Parameters.TariffText is String first
+                   ? String.Join(TariffPeriodSeparator,
+                                 new[] { first }.Concat(tariffChanges.Select(reading => reading.TariffText).OfType<String>()))
+                   : null;
+
+        /// <summary>
+        /// What separates the tariff periods in OCMF "TT".
+        /// </summary>
+        public const Char      TariffPeriodSeparator = '|';
+
+        #endregion
+
+        #region (internal) Add(Reading)
+
+        internal void Add(TariffChangeReading Reading)
+            => tariffChanges = [ .. tariffChanges, Reading ];
+
         #endregion
 
         #region (internal) StoredJSON() / TryParse(JSON, out Session)
@@ -103,7 +238,9 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                    TextOrNull("chargePointIdType",   Parameters.ChargePointIdType),
                    TextOrNull("chargePointId",       Parameters.ChargePointId),
                    TextOrNull("tariffText",          Parameters.TariffText),
-                   TextOrNull("stationSessionId",    Parameters.StationSessionId)
+                   TextOrNull("stationSessionId",    Parameters.StationSessionId),
+                   new JProperty("tariffChanges",    new JArray(tariffChanges.Select(reading => reading.ToJSON()))),
+                   new JProperty("pending",          Pending?.ToJSON())
                );
 
         /// <summary>
@@ -123,20 +260,35 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
             if (!MeterJSON.TryReadMoment(JSON["startedAt"], out var startedAt))
                 return null;
 
-            return new ChargingSession(
-                       id,
-                       startedAt,
-                       startValue.Value,
-                       keyId,
-                       new SessionParameters(
-                           Text(JSON, "identificationType"),
-                           Text(JSON, "identification"),
-                           Text(JSON, "chargePointIdType"),
-                           Text(JSON, "chargePointId"),
-                           Text(JSON, "tariffText"),
-                           Text(JSON, "stationSessionId")
-                       )
-                   );
+            var session = new ChargingSession(
+                              id,
+                              startedAt,
+                              startValue.Value,
+                              keyId,
+                              new SessionParameters(
+                                  Text(JSON, "identificationType"),
+                                  Text(JSON, "identification"),
+                                  Text(JSON, "chargePointIdType"),
+                                  Text(JSON, "chargePointId"),
+                                  Text(JSON, "tariffText"),
+                                  Text(JSON, "stationSessionId")
+                              )
+                          );
+
+            // A reading taken at a change of the tariff that cannot be read
+            // back any more makes the session nothing anybody can sign as what
+            // it was: the document would leave out a reading that was taken.
+            if (JSON["tariffChanges"] is JArray readings)
+                foreach (var entry in readings)
+                {
+                    if (TariffChangeReading.TryParse(entry) is not TariffChangeReading reading)
+                        return null;
+                    session.Add(reading);
+                }
+
+            session.Pending = PendingTariffChange.TryParse(JSON["pending"]);
+
+            return session;
 
         }
 
@@ -157,7 +309,9 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                    TextOrNull("chargePointIdType",   Parameters.ChargePointIdType),
                    TextOrNull("chargePointId",       Parameters.ChargePointId),
                    TextOrNull("tariffText",          Parameters.TariffText),
-                   TextOrNull("stationSessionId",    Parameters.StationSessionId)
+                   TextOrNull("stationSessionId",    Parameters.StationSessionId),
+                   new JProperty("tariffChanges",    new JArray(tariffChanges.Select(reading => reading.ToJSON()))),
+                   new JProperty("pending",          Pending?.ToJSON())
                );
 
         #endregion
@@ -196,17 +350,26 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
     /// <param name="KeyId">The key it was signed with.</param>
     /// <param name="PublicKey">That key as an OCMF reader wants it.</param>
     /// <param name="PublicKeyEncoding">How that is written.</param>
-    public sealed record SignedSession(String          SessionId,
-                                       String?         StationSessionId,
-                                       DateTimeOffset  StartedAt,
-                                       DateTimeOffset  StoppedAt,
-                                       Decimal         StartValue,
-                                       Decimal         StopValue,
-                                       String          Document,
-                                       String          KeyId,
-                                       String          PublicKey,
-                                       String          PublicKeyEncoding)
+    /// <param name="TariffChanges">The readings taken where the tariff changed, in the order taken.</param>
+    public sealed record SignedSession(String                               SessionId,
+                                       String?                              StationSessionId,
+                                       DateTimeOffset                       StartedAt,
+                                       DateTimeOffset                       StoppedAt,
+                                       Decimal                              StartValue,
+                                       Decimal                              StopValue,
+                                       String                               Document,
+                                       String                               KeyId,
+                                       String                               PublicKey,
+                                       String                               PublicKeyEncoding,
+                                       IReadOnlyList<TariffChangeReading>?  TariffChanges   = null)
     {
+
+        /// <summary>
+        /// The readings taken where the tariff changed; none for a session that
+        /// had none.
+        /// </summary>
+        public IReadOnlyList<TariffChangeReading>  TariffChangeReadings
+            => TariffChanges ?? [];
 
         #region ToJSON() / TryParse(JSON)
 
@@ -224,7 +387,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                    new JProperty("ocmf",               Document),
                    new JProperty("keyId",              KeyId),
                    new JProperty("publicKey",          PublicKey),
-                   new JProperty("encoding",           PublicKeyEncoding)
+                   new JProperty("encoding",           PublicKeyEncoding),
+                   new JProperty("tariffChanges",      new JArray(TariffChangeReadings.Select(reading => reading.ToJSON())))
                );
 
         /// <summary>
@@ -250,6 +414,13 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                 !MeterJSON.TryReadMoment(JSON["stoppedAt"], out var stoppedAt))
                 return null;
 
+            var tariffChanges = new List<TariffChangeReading>();
+
+            if (JSON["tariffChanges"] is JArray readings)
+                foreach (var entry in readings)
+                    if (TariffChangeReading.TryParse(entry) is TariffChangeReading reading)
+                        tariffChanges.Add(reading);
+
             return new SignedSession(
                        sessionId,
                        JSON["stationSessionId"]?.Type == JTokenType.String ? JSON["stationSessionId"]!.Value<String>() : null,
@@ -260,7 +431,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                        document,
                        keyId,
                        publicKey,
-                       encoding
+                       encoding,
+                       tariffChanges
                    );
 
         }
@@ -524,6 +696,66 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                 WriteSession();
 
                 Error    = null;
+                return true;
+
+            }
+
+        }
+
+        #endregion
+
+        #region TryAddTariffChange(Reading, out Error) / TrySetPending(Pending, out Error)
+
+        /// <summary>
+        /// Keep a reading taken at a change of the tariff with the session that
+        /// is running, on disk before anybody is told it was taken.
+        /// </summary>
+        public Boolean TryAddTariffChange(TariffChangeReading                    Reading,
+                                          [NotNullWhen(false)] out String?       Error)
+        {
+
+            lock (countersLock)
+            {
+
+                if (Current is null)
+                {
+                    Error = "No charging session is running here, so there is no tariff to change.";
+                    return false;
+                }
+
+                Current.Add(Reading);
+
+                WriteSession();
+
+                Error = null;
+                return true;
+
+            }
+
+        }
+
+        /// <summary>
+        /// Keep, or take away, the reading at a change of the tariff commanded
+        /// for later, with the session that is running.
+        /// </summary>
+        public Boolean TrySetPending(PendingTariffChange?                   Pending,
+                                     [NotNullWhen(false)] out String?       Error)
+        {
+
+            lock (countersLock)
+            {
+
+                if (Current is null)
+                {
+                    Error = "No charging session is running here, so there is no tariff to change.";
+                    return false;
+                }
+
+                Current.Pending = Pending;
+
+                WriteSession();
+
+                Error = null;
                 return true;
 
             }

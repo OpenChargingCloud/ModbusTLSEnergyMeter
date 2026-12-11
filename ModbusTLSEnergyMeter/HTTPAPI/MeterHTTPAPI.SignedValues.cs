@@ -62,6 +62,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
             AddHandler(HTTPPath.Root + "v1/sessions",            GetSession,           HTTPMethod.GET);
             AddHandler(HTTPPath.Root + "v1/sessions/start",      PostSessionStart,     HTTPMethod.POST);
             AddHandler(HTTPPath.Root + "v1/sessions/stop",       PostSessionStop,      HTTPMethod.POST);
+            AddHandler(HTTPPath.Root + "v1/sessions/tariff-change", PostTariffChange,  HTTPMethod.POST);
 
             AddHandler(HTTPPath.Root + "v1/keys",                GetKeys,              HTTPMethod.GET);
             AddHandler(HTTPPath.Root + "v1/keys",                PostKey,              HTTPMethod.POST);
@@ -326,6 +327,128 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
 
         #endregion
 
+        #region (private) PostTariffChange  (Request)
+
+        /// <summary>
+        /// POST /api/v1/sessions/tariff-change with an optional
+        /// {"stationSessionId": "...", "tariffText": "...", "at": "..."}: a
+        /// reading inside the running session where its tariff changes - at
+        /// once, or at the moment "at" says when that is still to come.
+        /// </summary>
+        /// <remarks>
+        /// Answers with the reading taken, or with when it will be: the reading
+        /// itself is signed at the stop, as one of the session's one document.
+        /// What it stood at is said here all the same, so that whoever asked
+        /// can report the very value the document will carry.
+        /// </remarks>
+        private async Task<HTTPResponse> PostTariffChange(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Run(MeterAccess.Meter), true, out var user, out var refused))
+                return refused;
+
+            String?          stationSessionId  = null;
+            String?          tariffText        = null;
+            DateTimeOffset?  at                = null;
+
+            if (!String.IsNullOrWhiteSpace(Request.HTTPBodyAsUTF8String))
+            {
+
+                if (!TryParseJSONObject(Request, out var json, out var errorResponse))
+                    return errorResponse;
+
+                foreach (var (name, set) in new (String, Action<String>)[] {
+                             ("stationSessionId",  text => stationSessionId = text),
+                             ("tariffText",        text => tariffText       = text)
+                         })
+                {
+
+                    if (json[name] is not JToken token || token.Type == JTokenType.Null)
+                        continue;
+
+                    if (token.Type != JTokenType.String)
+                        return ErrorJSON(Request, HTTPStatusCode.BadRequest, $"'{name}' is a text.");
+
+                    set(token.Value<String>()!);
+
+                }
+
+                if (json["at"] is JToken when && when.Type != JTokenType.Null)
+                {
+
+                    if (when.Type == JTokenType.Date)
+                        at = when.Value<DateTime>() is var moment && moment.Kind == DateTimeKind.Unspecified
+                                 ? new DateTimeOffset(moment, TimeSpan.Zero)
+                                 : new DateTimeOffset(when.Value<DateTime>());
+
+                    else if (when.Type == JTokenType.String &&
+                             DateTimeOffset.TryParse(when.Value<String>(),
+                                                     System.Globalization.CultureInfo.InvariantCulture,
+                                                     System.Globalization.DateTimeStyles.AssumeUniversal,
+                                                     out var parsed))
+                        at = parsed;
+
+                    else
+                        return ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                         "'at' is a moment, as ISO 8601 says one: \"2026-12-11T22:00:00Z\".");
+
+                }
+
+            }
+
+            var answer = await meter.Signer.ChangeTariff(stationSessionId, tariffText, at);
+
+            if (answer.Value is not TariffChangeAnswer done)
+                return Refused(Request, answer.Refusal!);
+
+            var session = done.Session;
+
+            if (done.Reading is TariffChangeReading reading)
+            {
+
+                meter.Log.Notice(
+                    $"'{user.Id}' had the charging session '{session.Id}'" +
+                    (session.Parameters.StationSessionId is String id ? $" ('{id}')" : "") +
+                    $" read at a change of the tariff: {reading.Value} kWh" +
+                    (reading.TariffText is String tariff ? $", the tariff from there on '{tariff}'." : "."),
+                    "sessions", "signing", "web"
+                );
+
+                return JSONResponse(Request, HTTPStatusCode.OK,
+                           new JObject(
+                               new JProperty("timestamp",         reading.Timestamp.UtcDateTime.ToString("o")),
+                               new JProperty("sessionId",         session.Id),
+                               new JProperty("stationSessionId",  session.Parameters.StationSessionId),
+                               new JProperty("value",             reading.Value),
+                               new JProperty("unit",              "kWh"),
+                               new JProperty("timeSync",          reading.TimeSync),
+                               new JProperty("tariffText",        reading.TariffText),
+                               new JProperty("tariffChanges",     session.TariffChanges.Count)
+                           ));
+
+            }
+
+            var pending = done.Pending!;
+
+            meter.Log.Notice(
+                $"'{user.Id}' commanded a reading of the charging session '{session.Id}'" +
+                (session.Parameters.StationSessionId is String sid ? $" ('{sid}')" : "") +
+                $" at a change of the tariff at {pending.At.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z" +
+                (pending.TariffText is String later ? $", the tariff from there on '{later}'." : "."),
+                "sessions", "signing", "web"
+            );
+
+            return JSONResponse(Request, HTTPStatusCode.Accepted,
+                       new JObject(
+                           new JProperty("sessionId",         session.Id),
+                           new JProperty("stationSessionId",  session.Parameters.StationSessionId),
+                           new JProperty("pending",           pending.ToJSON())
+                       ));
+
+        }
+
+        #endregion
+
         #region (private) Refused(Request, Refusal)
 
         /// <summary>
@@ -340,6 +463,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
                              SessionRefusalKind.InvalidParameter  => HTTPStatusCode.BadRequest,
                              SessionRefusalKind.Unreadable        => HTTPStatusCode.InternalServerError,
                              SessionRefusalKind.SigningFailed     => HTTPStatusCode.InternalServerError,
+                             SessionRefusalKind.TooManyReadings   => HTTPStatusCode.UnprocessableEntity,
                              _                                    => HTTPStatusCode.Conflict
                          },
                          Refusal.Why);

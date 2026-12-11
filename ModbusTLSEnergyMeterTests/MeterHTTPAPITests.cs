@@ -389,6 +389,80 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
 
         #endregion
 
+        #region ATariffChange_OverTheJSONAPI_EndsUpInTheSessionsDocument()
+
+        /// <summary>
+        /// POST /api/v1/sessions/tariff-change: at once, with the reading in the
+        /// answer; for later, with when; refused without a session and for a
+        /// guest - and the reading taken at once in the document of the stop.
+        /// </summary>
+        [Test]
+        public async Task ATariffChange_OverTheJSONAPI_EndsUpInTheSessionsDocument()
+        {
+
+            await CreateUserAsync("gwen", "Correct-Horse-1", MeterAccess.Guest);
+
+            using var administrator = await SignInAsAdministrator();
+            using var guest         = await SignIn("gwen", "Correct-Horse-1");
+
+            var (none, noSession) = await administrator.Call(HttpMethod.Post, "api/v1/sessions/tariff-change", new { });
+
+            var (started, _)      = await administrator.Call(HttpMethod.Post, "api/v1/sessions/start",
+                                                             new { tariffText = "001;EUR;0;35;0;0", stationSessionId = "station-session-9" });
+
+            var (forbidden, _)    = await guest.        Call(HttpMethod.Post, "api/v1/sessions/tariff-change", new { });
+            var (other, _)        = await administrator.Call(HttpMethod.Post, "api/v1/sessions/tariff-change", new { stationSessionId = "station-session-8" });
+            var (badAt, _)        = await administrator.Call(HttpMethod.Post, "api/v1/sessions/tariff-change", new { at = "tonight" });
+
+            var (now, taken)      = await administrator.Call(HttpMethod.Post, "api/v1/sessions/tariff-change",
+                                                             new { stationSessionId = "station-session-9", tariffText = "001;EUR;0;25;0;0" });
+
+            var later             = DateTimeOffset.UtcNow.AddHours(1);
+            var (accepted, ahead) = await administrator.Call(HttpMethod.Post, "api/v1/sessions/tariff-change",
+                                                             new { at = later.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ") });
+
+            var (_, running)      = await administrator.Call(HttpMethod.Get,  "api/v1/sessions");
+            var (stopped, signed) = await administrator.Call(HttpMethod.Post, "api/v1/sessions/stop", new { });
+
+            Assert.Multiple(() => {
+
+                Assert.That(none,                                           Is.EqualTo(HttpStatusCode.Conflict), noSession?.ToString());
+                Assert.That(started,                                        Is.EqualTo(HttpStatusCode.Created));
+                Assert.That(forbidden,                                      Is.EqualTo(HttpStatusCode.Forbidden));
+                Assert.That(other,                                          Is.EqualTo(HttpStatusCode.Conflict));
+                Assert.That(badAt,                                          Is.EqualTo(HttpStatusCode.BadRequest));
+
+                Assert.That(now,                                            Is.EqualTo(HttpStatusCode.OK), taken?.ToString());
+                Assert.That(taken?["stationSessionId"]?.ToString(),         Is.EqualTo("station-session-9"));
+                Assert.That(taken?["tariffText"]?.ToString(),               Is.EqualTo("001;EUR;0;25;0;0"));
+                Assert.That(taken?["tariffChanges"]?.Value<Int32>(),        Is.EqualTo(1));
+                Assert.That(taken?["value"]?.Type,                          Is.EqualTo(JTokenType.Float).Or.EqualTo(JTokenType.Integer));
+
+                Assert.That(accepted,                                       Is.EqualTo(HttpStatusCode.Accepted), ahead?.ToString());
+                Assert.That(new DateTimeOffset(ahead!["pending"]!["at"]!.Value<DateTime>().ToUniversalTime()).ToUnixTimeSeconds(),
+                                                                            Is.EqualTo(later.ToUnixTimeSeconds()));
+
+                Assert.That((running?["session"]?["tariffChanges"] as JArray)?.Count, Is.EqualTo(1));
+                Assert.That(running?["session"]?["pending"]?.Type,          Is.EqualTo(JTokenType.Object));
+
+                Assert.That(stopped,                                        Is.EqualTo(HttpStatusCode.OK), signed?.ToString());
+
+            });
+
+            var document = signed!["ocmf"]!.ToString();
+            var payload  = JObject.Parse(document.Split('|', 2)[1][..document.Split('|', 2)[1].LastIndexOf("|{", StringComparison.Ordinal)]);
+
+            Assert.Multiple(() => {
+                Assert.That(payload["RD"]!.Select(reading => reading["TX"]?.ToString()), Is.EqualTo(new[] { "B", "T", "E" }), "the reading for later was not due");
+                Assert.That(payload["TT"]?.ToString(),                                   Is.EqualTo("001;EUR;0;35;0;0|001;EUR;0;25;0;0"));
+                Assert.That(meter!.Log.Recent(200, Tag: "sessions").Select(entry => entry.Message),
+                            Has.Some.Contains("was stopped before"), "the reading for later that the stop dropped");
+            });
+
+        }
+
+        #endregion
+
         #region AnAdministrator_CanMakeAReadOnlyAccount()
 
         /// <summary>

@@ -151,7 +151,7 @@ SunSpec Common Model 1 followed by a subset of Meter Model 213, based at 40000:
 | 40089 - 40093 | energy exported, energy imported, scale factor (0) |
 | 40094 | meter mode - **commanded**, `0` net, `1` import only, `2` export only |
 | 40095 | reset energy - **commanded**, write `0xCAFE` to clear both counters |
-| 40096 - 51247 | the session model, 64900 - see [Over Modbus](#over-modbus-the-session-model) |
+| 40096 - 51259 | the session model, 64900 - see [Over Modbus](#over-modbus-the-session-model) |
 | 51248 - 51249 | end-of-models marker |
 
 Everything not marked is read-only; a write to it is refused whatever the role.
@@ -396,7 +396,8 @@ mean the group they were moved into.
 | `GET  /api/v1/signedMeterValues?format=&key=` | one reading, signed; `ocmf` or `alfen` |
 | `GET  /api/v1/sessions` | the charging session that is running, if one is |
 | `POST /api/v1/sessions/start` | begin one; answers with the time and the public key |
-| `POST /api/v1/sessions/stop` | end it; answers with one OCMF document holding both readings |
+| `POST /api/v1/sessions/stop` | end it; answers with one OCMF document holding all its readings |
+| `POST /api/v1/sessions/tariff-change` | a reading inside it where the tariff changes, now or at `at`; signed at the stop |
 | `GET  /api/v1/keys` | the signing keys, without their private halves |
 | `POST /api/v1/keys` | make one: `{"algorithm": "Ed448"}` |
 | `PUT  /api/v1/keys/{id}/default` | sign with this one from now on |
@@ -835,6 +836,51 @@ second while the first runs is a 409 naming the one that is open, and the key
 the session started with is the key it is signed with at the end - a document
 whose two readings were signed by different keys is not one document.
 
+### Where the tariff changes
+
+When the price of energy changes during a charge - at 22:00 by the clock, or
+because the station was given a new tariff - the energy has to be cut there by
+the meter, or whoever bills it has to guess. A reading at a change of the tariff
+does that: one more reading inside the session, OCMF `TX` `"T"` between `"B"` and
+`"E"`, signed at the stop as part of the session's one document.
+
+```bash
+curl -b jar -X POST http://127.0.0.1:2351/api/v1/sessions/tariff-change -H 'Content-Type: application/json' -d '{"tariffText":"001;EUR;0;25;0;0"}'
+```
+
+```json
+{ "timestamp":      "2026-12-11T22:00:00.012Z",
+  "sessionId":      "20261211-195503-8d1f2a",
+  "value":          13.25,
+  "unit":           "kWh",
+  "timeSync":       "S",
+  "tariffText":     "001;EUR;0;25;0;0",
+  "tariffChanges":  1 }
+```
+
+Nothing is signed now and nothing is handed out as evidence: the value is in the
+answer so that a station can report the very number the document will carry,
+and the reading is kept with the session, on disk, until the stop signs it.
+
+| | | |
+|---|---|---|
+| `tariffText` | the tariff from this reading on | appended to the session's `TT`, after a vertical bar: `001;EUR;0;35;0;0\|001;EUR;0;25;0;0` - the tariffs of all periods in order, as Chargy reads them. Without one the tariff stays, and the reading only cuts the session. A session begun without a tariff takes none later; a tariff text with a `\|` in it is refused |
+| `stationSessionId` | the session meant | refused with a 409 when another is running |
+| `at` | when | a moment still to come: the meter keeps it with the session and takes the reading by its own clock then, so the cut does not depend on how fast the command arrives - answered with a 202 and the moment. Past or absent: at once, answered with the reading |
+
+One reading for later waits at a time; commanding another replaces it, one at
+once leaves it waiting. It outlives a restart, and is taken late rather than not
+at all when its moment passed while the meter was down - its time is when it was
+taken. A stop takes it first when its moment has come, and drops it, with a
+warning in the log, when it has not.
+
+A session has room for 32 such readings, and fewer when its document would not
+fit into the 8192 registers it is read from over Modbus: the key's signature
+counts - an ML-DSA-87 signature takes more than half of them - and so do the
+tariff texts. The reading that would not fit is refused, with a 422, while it can
+still be; the readings are never below the last one, or the counter has gone
+backwards and the reading is refused as a stop would be.
+
 
 ### Over Modbus: the session model
 
@@ -858,25 +904,33 @@ Model 64900, its points counted from the register after its length:
 
 | Point | Registers | | |
 |---:|---:|---|---|
-| 0 | 1 | command | **commanded** - `1` starts a session, `2` stops it; reads 0 |
+| 0 | 1 | command | **commanded** - `1` starts a session, `2` stops it, `3` takes a reading at a change of the tariff; reads 0 |
 | 1 | 1 | state | `0` none, `1` running, `2` stopped and its document here |
 | 2 | 1 | error | why this connection's last command was refused, `0` when it was not |
 | 3 | 1 | pad | |
 | 4 | 64 | error text | the same in words |
-| 68 | 32 | session id | **commanded** - for a start, what the session is to be known by; for a stop, the session meant |
+| 68 | 32 | session id | **commanded** - for a start, what the session is to be known by; for a stop or a `3`, the session meant |
 | 100 | 8 | `IT` | **commanded** |
 | 108 | 40 | `ID` | **commanded** |
 | 148 | 8 | `CT` | **commanded** |
 | 156 | 40 | `CI` | **commanded** |
-| 196 | 128 | `TT` | **commanded** - more than one request writes: at most 123 registers go into one |
+| 196 | 128 | `TT` | **commanded** - for a start the session's tariff, for a `3` the one from that reading on; more than one request writes it: at most 123 registers go into one |
 | 324 | 32 | current session id | the session id the running session, or the stopped one whose document is here, is known by |
 | 356 | 1 | public key length | in bytes |
 | 357 | 2600 | public key | hex, as an OCMF reader wants it: a SubjectPublicKeyInfo for ECDSA, the raw key for EdDSA and ML-DSA |
 | 2957 | 1 | document length | in bytes |
 | 2958 | 8192 | document | the OCMF document of the last session that was stopped |
+| 11150 | 2 | at | **commanded** - when a `3` is to take its reading: UTC seconds since 1970, high word first; `0` for at once |
+| 11152 | 2 | pending | when the reading commanded for later is due, in UTC seconds; `0` when none is |
+| 11154 | 1 | tariff changes | how many readings at a change of the tariff the running session, or the stopped one whose document is here, has |
+| 11155 | 1 | pad | |
+| 11156 | 2 | last change time | when the last of them was taken, in UTC seconds; `0` when there is none |
+| 11158 | 4 | last change value | what the meter stood at then, in mWh (kWh times a million), unsigned 64 bits, high word first |
 
 Texts are UTF-8, two bytes to a register with the first in the high byte, padded
-with NUL. The length is 11150; at this meter the model's id is at 40096.
+with NUL. The length is 11162; at this meter the model's id is at 40096. The
+points from 11150 on came with the readings at a change of the tariff, after the
+document, so that nothing before them moved.
 
 **What a connection writes is that connection's.** The parameters of a command
 are not shared registers: one connection does not see what another wrote, and
@@ -886,7 +940,12 @@ write one.
 
 A start is the parameters, then `1` into the command register - in one request
 or several. A stop is `2`, with the session id first when the station wants to be
-sure it stops its own. A refused command is answered with exception `03`, or
+sure it stops its own. A reading at a change of the tariff is `3`, with the tariff
+from there on in `TT`, the session id, and `at` when it is to be taken later -
+as [over the JSON API](#where-the-tariff-changes). A station reads `last change
+time` and `last change value` back afterwards to report the reading it caused. A
+meter from before `3` answers it with exception `03`, as any number that is no
+command. A refused command is answered with exception `03`, or
 `04` when the counter could not be read or the session not signed, and the error
 registers of that connection say why; the state and the document are everybody's.
 

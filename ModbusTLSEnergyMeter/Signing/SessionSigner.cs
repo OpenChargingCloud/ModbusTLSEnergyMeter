@@ -59,6 +59,18 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
 
 
     /// <summary>
+    /// What a change of the tariff came to: the reading taken, or the one
+    /// commanded for later.
+    /// </summary>
+    /// <param name="Session">The session it belongs to.</param>
+    /// <param name="Reading">The reading taken, when it was taken at once.</param>
+    /// <param name="Pending">The reading commanded for later, when it was.</param>
+    public sealed record TariffChangeAnswer(ChargingSession       Session,
+                                            TariffChangeReading?  Reading,
+                                            PendingTariffChange?  Pending);
+
+
+    /// <summary>
     /// What this meter says about itself in every OCMF document it signs: as
     /// the gateway that signs, and about the meter that measured - which are
     /// one device while it measures with its own simulation, and two once it
@@ -96,16 +108,31 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
     /// the first had already taken it.
     /// </para>
     /// </remarks>
-    public sealed class SessionSigner
+    public sealed class SessionSigner : IDisposable
     {
 
         #region Data
+
+        /// <summary>
+        /// How many readings at a change of the tariff one session may have at
+        /// most, whatever room its document has: a station that commands one a
+        /// minute has lost track of its tariff rather than found a new one.
+        /// </summary>
+        public const Int32                                      MaxTariffChanges = 32;
 
         private readonly SemaphoreSlim                          gate = new (1, 1);
         private readonly Func<Task<Decimal>>                    importedWh;
         private readonly Func<MeterDescription>                 description;
         private readonly Func<Boolean>                          clockIsSynchronised;
         private readonly Action                                 saveCounters;
+        private readonly Action<String>                         onTaken;
+        private readonly Action<String>                         onMissed;
+
+        private static readonly TimeSpan                        MaxTimerWait = TimeSpan.FromDays(1);
+
+        private readonly Lock                                   timerLock = new();
+        private          ITimer?                                pendingTimer;
+        private          Boolean                                disposed;
 
         #endregion
 
@@ -130,12 +157,16 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         /// <param name="Description">What the meter says about itself in a document.</param>
         /// <param name="ClockIsSynchronised">Whether a time server has answered.</param>
         /// <param name="SaveCounters">Write the energy counters down, at both ends of a session.</param>
+        /// <param name="OnTaken">Said when a reading commanded for later was taken.</param>
+        /// <param name="OnMissed">Said when a reading commanded for later could not be taken, and why.</param>
         public SessionSigner(ChargingSessions        Sessions,
                              MeterKeyStore           Keys,
                              Func<Task<Decimal>>     ImportedWh,
                              Func<MeterDescription>  Description,
                              Func<Boolean>           ClockIsSynchronised,
-                             Action                  SaveCounters)
+                             Action                  SaveCounters,
+                             Action<String>?         OnTaken    = null,
+                             Action<String>?         OnMissed   = null)
         {
 
             this.Sessions             = Sessions;
@@ -144,6 +175,14 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
             this.description          = Description;
             this.clockIsSynchronised  = ClockIsSynchronised;
             this.saveCounters         = SaveCounters;
+            this.onTaken              = OnTaken  ?? (_ => { });
+            this.onMissed             = OnMissed ?? (_ => { });
+
+            // A reading commanded for later before this meter was restarted is
+            // still due - at once, when its moment passed while nothing here
+            // was running: late, and saying when it was taken, rather than not
+            // at all.
+            Arm();
 
         }
 
@@ -245,6 +284,17 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
             try
             {
 
+                // A reading at a change of the tariff whose moment has come
+                // belongs into this document before its end. Taken first - and
+                // before the end reading, which must not stand below it - as
+                // its timer would have taken it had the stop not come between.
+                if (Sessions.Current is ChargingSession due &&
+                    due.Pending is PendingTariffChange pending &&
+                    pending.At <= Sessions.TimeProvider.GetUtcNow())
+                {
+                    await TakePendingLocked(due, pending);
+                }
+
                 Decimal wh;
 
                 try
@@ -271,9 +321,9 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                                                                     $"not '{StationSessionId.Trim()}'. It is still running.");
                     }
 
-                    if (stopValue < open.StartValue)
+                    if (stopValue < open.LastValue)
                         return SessionAnswer<SignedSession>.Refused(SessionRefusalKind.CounterBackwards,
-                                                                    $"This session started at {open.StartValue} kWh and the meter now stands at " +
+                                                                    $"This session {(open.TariffChanges.Count > 0 ? "was last read" : "started")} at {open.LastValue} kWh and the meter now stands at " +
                                                                     $"{stopValue} kWh, so stopping it would report less energy than none. " +
                                                                      "The counter has gone backwards - cleared, or lost further than the last time " +
                                                                      "it was written down. The session is still running and can be stopped once the " +
@@ -283,6 +333,14 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
 
                 if (!Sessions.TryStop(out var session, out var problem))
                     return SessionAnswer<SignedSession>.Refused(SessionRefusalKind.NotRunning, problem);
+
+                // A reading still to come will not: the session it was for has
+                // ended before its moment.
+                Arm();
+
+                if (session.Pending is PendingTariffChange dropped)
+                    onMissed($"The reading at a change of the tariff due at {dropped.At.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z was not taken: " +
+                             $"the charging session '{session.Id}' was stopped before.");
 
                 // The key the session began with, not whatever is the identity
                 // now: a document whose two readings were signed by different
@@ -302,11 +360,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                     var document = OCMFWriter.Build(
                                        Keys,
                                        key,
-                                       Payload($"T{Sessions.NextTransaction()}", session.Parameters),
-                                       [
-                                           Reading(session.StartedAt, session.StartValue, "B"),
-                                           Reading(now,               stopValue,          "E")
-                                       ]
+                                       Payload($"T{Sessions.NextTransaction()}", PeriodsOf(session)),
+                                       ReadingsOf(session, now, stopValue)
                                    );
 
                     saveCounters();
@@ -323,7 +378,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                                      document,
                                      key.Id,
                                      publicKey,
-                                     encoding
+                                     encoding,
+                                     [ .. session.TariffChanges ]
                                  );
 
                     Sessions.Keep(signed);
@@ -341,6 +397,405 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
             finally
             {
                 gate.Release();
+            }
+
+        }
+
+        #endregion
+
+        #region ChangeTariff(StationSessionId = null, TariffText = null, At = null)
+
+        /// <summary>
+        /// Take a reading inside the charging session that is running, where
+        /// its tariff changes: at once, or at the given moment when that is
+        /// still to come.
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// The reading is kept with the session and signed with it at the stop,
+        /// as one more reading of its one document, OCMF TX "T" between "B" and
+        /// "E". Nothing is signed or handed out now: a reading signed on its own
+        /// is a fact about a meter, and the energy of a tariff period an
+        /// inference somebody else draws; inside the session's document the
+        /// periods are part of what was signed.
+        /// </para>
+        /// <para>
+        /// A tariff text given is the tariff from that reading on, and the
+        /// document's "TT" lists the tariffs of all periods in order, separated
+        /// by a vertical bar. None given leaves the tariff as it was, and the
+        /// reading only cuts the session where the price of energy changes by
+        /// the tariff it already has.
+        /// </para>
+        /// <para>
+        /// A moment still to come is kept with the session, on disk, and the
+        /// reading is taken by this meter's own clock when it comes - so where
+        /// the session is cut does not depend on how fast a station's command
+        /// gets here. One such reading waits at a time; commanding another
+        /// replaces it. A reading at once leaves it waiting.
+        /// </para>
+        /// </remarks>
+        /// <param name="StationSessionId">The session meant, when whoever asks wants to be sure.</param>
+        /// <param name="TariffText">The tariff in force from the reading on, or null to keep the one before.</param>
+        /// <param name="At">When to take the reading; null, or a moment that has passed, for at once.</param>
+        public async Task<SessionAnswer<TariffChangeAnswer>> ChangeTariff(String?          StationSessionId   = null,
+                                                                          String?          TariffText         = null,
+                                                                          DateTimeOffset?  At                 = null)
+        {
+
+            await gate.WaitAsync();
+
+            try
+            {
+
+                if (Sessions.Current is not ChargingSession open)
+                    return SessionAnswer<TariffChangeAnswer>.Refused(SessionRefusalKind.NotRunning,
+                                                                     "No charging session is running here, so there is no tariff to change.");
+
+                if (!String.IsNullOrWhiteSpace(StationSessionId) &&
+                    open.Parameters.StationSessionId != StationSessionId.Trim())
+                {
+                    return SessionAnswer<TariffChangeAnswer>.Refused(SessionRefusalKind.NotThisSession,
+                                                                     $"The session running here is '{open.Parameters.StationSessionId ?? "(none given)"}', " +
+                                                                     $"not '{StationSessionId.Trim()}'. Its tariff is as it was.");
+                }
+
+                var tariffText = String.IsNullOrWhiteSpace(TariffText) ? null : TariffText.Trim();
+
+                if (tariffText is not null)
+                {
+
+                    if (tariffText.Any(Char.IsControl))
+                        return SessionAnswer<TariffChangeAnswer>.Refused(SessionRefusalKind.InvalidParameter,
+                                                                         "The tariff text has a control character in it.");
+
+                    if (tariffText.Contains(ChargingSession.TariffPeriodSeparator))
+                        return SessionAnswer<TariffChangeAnswer>.Refused(SessionRefusalKind.InvalidParameter,
+                                                                         $"The tariff text has a '{ChargingSession.TariffPeriodSeparator}' in it, which separates the tariffs " +
+                                                                          "of a session's periods in its document: one tariff at a time.");
+
+                    if (open.Parameters.TariffText is null)
+                        return SessionAnswer<TariffChangeAnswer>.Refused(SessionRefusalKind.InvalidParameter,
+                                                                         "This session began without a tariff text, so its document cannot say which tariff came before this one. " +
+                                                                         "Command the change without a tariff text to cut the session here, or begin sessions with their tariff.");
+
+                }
+
+                var now = Sessions.TimeProvider.GetUtcNow();
+
+                if (At is DateTimeOffset at && at > now)
+                {
+
+                    var pending = new PendingTariffChange(at, tariffText);
+
+                    // Room for it now, while it can still be said no to: at its
+                    // moment there is nobody to answer.
+                    if (Room(open, new TariffChangeReading(at, open.LastValue, "S", tariffText)) is SessionRefusal noRoom)
+                        return SessionAnswer<TariffChangeAnswer>.Refused(noRoom.Kind, noRoom.Why);
+
+                    var replaced = open.Pending;
+
+                    if (!Sessions.TrySetPending(pending, out var problem))
+                        return SessionAnswer<TariffChangeAnswer>.Refused(SessionRefusalKind.NotRunning, problem);
+
+                    Arm();
+
+                    if (replaced is not null)
+                        onMissed($"The reading at a change of the tariff due at {replaced.At.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z in the charging session '{open.Id}' " +
+                                 $"was replaced by one due at {at.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z.");
+
+                    return SessionAnswer<TariffChangeAnswer>.Done(new TariffChangeAnswer(open, null, pending));
+
+                }
+
+                return await TakeLocked(open, tariffText);
+
+            }
+            finally
+            {
+                gate.Release();
+            }
+
+        }
+
+        #endregion
+
+        #region (private) TakeLocked(Session, TariffText)
+
+        /// <summary>
+        /// Take a reading at a change of the tariff now, with the gate held.
+        /// </summary>
+        private async Task<SessionAnswer<TariffChangeAnswer>> TakeLocked(ChargingSession  Session,
+                                                                         String?          TariffText)
+        {
+
+            Decimal wh;
+
+            try
+            {
+                wh = await importedWh();
+            }
+            catch (EnergyUnreadable e)
+            {
+                return SessionAnswer<TariffChangeAnswer>.Refused(SessionRefusalKind.Unreadable, e.Message);
+            }
+
+            var reading = new TariffChangeReading(
+                              Sessions.TimeProvider.GetUtcNow(),
+                              wh / 1000m,
+                              clockIsSynchronised() ? "S" : "I",
+                              TariffText
+                          );
+
+            if (reading.Value < Session.LastValue)
+                return SessionAnswer<TariffChangeAnswer>.Refused(SessionRefusalKind.CounterBackwards,
+                                                                 $"This session was last read at {Session.LastValue} kWh and the meter now stands at {reading.Value} kWh. " +
+                                                                  "The counter has gone backwards, so no reading is taken here; the session is still running.");
+
+            if (Room(Session, reading) is SessionRefusal noRoom)
+                return SessionAnswer<TariffChangeAnswer>.Refused(noRoom.Kind, noRoom.Why);
+
+            if (!Sessions.TryAddTariffChange(reading, out var problem))
+                return SessionAnswer<TariffChangeAnswer>.Refused(SessionRefusalKind.NotRunning, problem);
+
+            // As at both ends of a session: the counter goes down beside the
+            // reading taken from it.
+            saveCounters();
+
+            return SessionAnswer<TariffChangeAnswer>.Done(new TariffChangeAnswer(Session, reading, null));
+
+        }
+
+        #endregion
+
+        #region (private) TakePendingLocked(Session, Pending)
+
+        /// <summary>
+        /// Take the reading commanded for later, with the gate held, and say
+        /// what came of it - there is nobody waiting for an answer.
+        /// </summary>
+        private async Task TakePendingLocked(ChargingSession      Session,
+                                             PendingTariffChange  Pending)
+        {
+
+            Sessions.TrySetPending(null, out _);
+
+            var answer = await TakeLocked(Session, Pending.TariffText);
+
+            if (answer.Value?.Reading is TariffChangeReading reading)
+                onTaken($"The charging session '{Session.Id}' was read at a change of the tariff due at {Pending.At.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z: " +
+                        $"{reading.Value} kWh at {reading.Timestamp.UtcDateTime:yyyy-MM-dd HH:mm:ss.fff}Z" +
+                        (reading.TariffText is String tariff ? $", the tariff from there on '{tariff}'." : "."));
+            else
+                onMissed($"The reading at a change of the tariff due at {Pending.At.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z in the charging session '{Session.Id}' " +
+                         $"was not taken: {answer.Refusal?.Why}");
+
+        }
+
+        #endregion
+
+        #region (private) Arm() / TakePending()
+
+        /// <summary>
+        /// Set the timer for the reading commanded for later, or take it away
+        /// when there is none.
+        /// </summary>
+        private void Arm()
+        {
+
+            lock (timerLock)
+            {
+
+                pendingTimer?.Dispose();
+                pendingTimer = null;
+
+                if (disposed || Sessions.Current?.Pending is not PendingTariffChange pending)
+                    return;
+
+                var due = pending.At - Sessions.TimeProvider.GetUtcNow();
+
+                // A timer waits some 49 days at most. One further away is set
+                // for a day and set again when it fires early, as any timer
+                // that fires early is.
+                pendingTimer = Sessions.TimeProvider.CreateTimer(
+                                   _ => _ = TakePending(),
+                                   null,
+                                   due <= TimeSpan.Zero ? TimeSpan.Zero
+                                       : due > MaxTimerWait ? MaxTimerWait
+                                       : due,
+                                   Timeout.InfiniteTimeSpan
+                               );
+
+            }
+
+        }
+
+        /// <summary>
+        /// Take the reading commanded for later, when its moment has come and
+        /// it is still the one commanded.
+        /// </summary>
+        private async Task TakePending()
+        {
+
+            try
+            {
+
+                await gate.WaitAsync();
+
+                try
+                {
+
+                    if (disposed)
+                        return;
+
+                    if (Sessions.Current is ChargingSession open &&
+                        open.Pending  is PendingTariffChange pending)
+                    {
+
+                        // A timer fires a little early now and then; one that
+                        // did is set again rather than taking a reading before
+                        // the moment it was commanded for.
+                        if (pending.At > Sessions.TimeProvider.GetUtcNow())
+                        {
+                            Arm();
+                            return;
+                        }
+
+                        await TakePendingLocked(open, pending);
+
+                    }
+
+                    Arm();
+
+                }
+                finally
+                {
+                    gate.Release();
+                }
+
+            }
+            catch (ObjectDisposedException)
+            {
+                // The meter went away under the timer.
+            }
+            catch (Exception e)
+            {
+                onMissed($"A reading at a change of the tariff could not be taken: {e.Message}");
+            }
+
+        }
+
+        #endregion
+
+        #region (private) Room(Session, Next)
+
+        /// <summary>
+        /// Why the session's document would have no room for one reading more,
+        /// or null when it has.
+        /// </summary>
+        /// <remarks>
+        /// Counted as the document will be at the stop: every reading so far,
+        /// this one, and an end reading with more digits than any this session
+        /// will see, signed with the key the session began with - an ML-DSA
+        /// signature takes more than half of the room on its own.
+        /// </remarks>
+        private SessionRefusal? Room(ChargingSession      Session,
+                                     TariffChangeReading  Next)
+        {
+
+            if (Session.TariffChanges.Count >= MaxTariffChanges)
+                return new SessionRefusal(SessionRefusalKind.TooManyReadings,
+                                          $"This session has {Session.TariffChanges.Count} readings at a change of the tariff already, " +
+                                          $"and {MaxTariffChanges} is as many as one session takes.");
+
+            if (Keys.Get(Session.KeyId) is not MeterKey key)
+                return new SessionRefusal(SessionRefusalKind.NoKey,
+                                          $"The key '{Session.KeyId}' this session was started with is gone, so it cannot be signed as one document.");
+
+            var readings = Session.TariffChanges.Append(Next).ToArray();
+            var tariff   = Session.Parameters.TariffText is String first
+                               ? String.Join(ChargingSession.TariffPeriodSeparator,
+                                             new[] { first }.Concat(readings.Select(reading => reading.TariffText).OfType<String>()))
+                               : null;
+
+            var size     = OCMFWriter.SizeOf(
+                               key.Algorithm,
+                               Payload($"T{UInt64.MaxValue}", Session.Parameters with { TariffText = tariff }),
+                               [
+                                   Reading(Session.StartedAt, Session.StartValue, "B"),
+                                   .. readings.Select(reading => ReadingOf(reading)),
+                                   Reading(Next.Timestamp, Next.Value + 1_000_000_000m, "E")
+                               ]
+                           );
+
+            var room     = SessionModel.DocumentRegisters * 2;
+
+            return size > room
+                       ? new SessionRefusal(SessionRefusalKind.TooManyReadings,
+                                            $"With one reading more this session's document would take up to {size} bytes, and a document is read " +
+                                            $"over Modbus from {room}. It was begun with a {key.Algorithm} key, whose signatures are " +
+                                            $"{OCMFWriter.MaxSignatureBytes(key.Algorithm)} bytes; the tariff texts of its periods count too.")
+                       : null;
+
+        }
+
+        #endregion
+
+        #region (private) PeriodsOf(Session) / ReadingsOf(Session, StoppedAt, StopValue) / ReadingOf(Reading)
+
+        /// <summary>
+        /// What the session was begun with, with the tariffs of all its periods.
+        /// </summary>
+        private static SessionParameters PeriodsOf(ChargingSession Session)
+
+            => Session.Parameters with { TariffText = Session.TariffTextOfAllPeriods };
+
+        /// <summary>
+        /// The readings of the session's one document: where it began, where
+        /// its tariff changed, and where it ended.
+        /// </summary>
+        private IEnumerable<OCMFReadingToWrite> ReadingsOf(ChargingSession  Session,
+                                                           DateTimeOffset   StoppedAt,
+                                                           Decimal          StopValue)
+        {
+
+            yield return Reading(Session.StartedAt, Session.StartValue, "B");
+
+            foreach (var reading in Session.TariffChanges)
+                yield return ReadingOf(reading);
+
+            yield return Reading(StoppedAt, StopValue, "E");
+
+        }
+
+        /// <summary>
+        /// A reading at a change of the tariff, with how far the clock could be
+        /// trusted when it was taken rather than when it is signed.
+        /// </summary>
+        private static OCMFReadingToWrite ReadingOf(TariffChangeReading Reading)
+
+            => new (
+                   Reading.Timestamp,
+                   Reading.Value,
+                   "T",
+                   TimeSync:  Reading.TimeSync
+               );
+
+        #endregion
+
+        #region Dispose()
+
+        /// <summary>
+        /// Let go of the timer of a reading commanded for later. The reading
+        /// stays with the session, on disk, for the next start of this meter.
+        /// </summary>
+        public void Dispose()
+        {
+
+            lock (timerLock)
+            {
+                disposed = true;
+                pendingTimer?.Dispose();
+                pendingTimer = null;
             }
 
         }

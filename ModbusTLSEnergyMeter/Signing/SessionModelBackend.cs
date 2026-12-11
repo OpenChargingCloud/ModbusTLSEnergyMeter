@@ -316,7 +316,12 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
             if (refusal is null)
                 return null;
 
-            Model.OnRefused($"{Who} was refused a {(what == (UInt16) SessionCommand.Start ? "start" : what == (UInt16) SessionCommand.Stop ? "stop" : $"command {what}")}: {refusal.Why}");
+            Model.OnRefused($"{Who} was refused {(SessionCommand) what switch {
+                                                     SessionCommand.Start         => "a start",
+                                                     SessionCommand.Stop          => "a stop",
+                                                     SessionCommand.TariffChange  => "a reading at a change of the tariff",
+                                                     _                            => $"command {what}"
+                                                 }}: {refusal.Why}");
 
             return ModbusPDU.BuildException(
                        Function,
@@ -400,9 +405,41 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
 
                     }
 
+                case SessionCommand.TariffChange:
+                    {
+
+                        var sessionId  = SessionModel.Decode(given.AsSpan(SessionModel.SessionId,  SessionModel.SessionIdLength));
+                        var tariffText = SessionModel.Decode(given.AsSpan(SessionModel.TariffText, SessionModel.TariffTextLength));
+
+                        if (sessionId is null)
+                            return new SessionRefusal(SessionRefusalKind.InvalidParameter, "The session id is not UTF-8.");
+
+                        if (tariffText is null)
+                            return new SessionRefusal(SessionRefusalKind.InvalidParameter, "The tariff text is not UTF-8.");
+
+                        var seconds    = (UInt32) (given[SessionModel.At] << 16 | given[SessionModel.At + 1]);
+
+                        var answer     = await Model.Signer.ChangeTariff(
+                                                   sessionId,
+                                                   tariffText,
+                                                   seconds == 0 ? null : DateTimeOffset.FromUnixTimeSeconds(seconds)
+                                               );
+
+                        if (answer.Value is TariffChangeAnswer done)
+                            Model.OnDone(done.Reading is TariffChangeReading reading
+                                             ? $"{Who} had the charging session '{done.Session.Id}' read at a change of the tariff: {reading.Value} kWh" +
+                                               (reading.TariffText is String tariff ? $", the tariff from there on '{tariff}'." : ".")
+                                             : $"{Who} commanded a reading of the charging session '{done.Session.Id}' at a change of the tariff " +
+                                               $"at {done.Pending!.At.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z" +
+                                               (done.Pending.TariffText is String later ? $", the tariff from there on '{later}'." : "."));
+
+                        return answer.Refusal;
+
+                    }
+
                 default:
                     return new SessionRefusal(SessionRefusalKind.UnknownCommand,
-                                              $"{Command} is no command. 1 starts a session, 2 stops it.");
+                                              $"{Command} is no command. 1 starts a session, 2 stops it, 3 takes a reading at a change of the tariff.");
 
             }
 
@@ -490,6 +527,31 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                         document ??= Encoded(current is null ? last?.Document : null, SessionModel.DocumentRegisters);
                         return document.Value.Registers[point - SessionModel.Document];
 
+                    case SessionModel.At:
+                    case SessionModel.At + 1:
+                        // What this connection wrote for its next command.
+                        return Backend.given[point];
+
+                    case SessionModel.Pending:
+                    case SessionModel.Pending + 1:
+                        return Word(current?.Pending is PendingTariffChange pending ? (UInt64) pending.At.ToUnixTimeSeconds() : 0,
+                                    2, point - SessionModel.Pending);
+
+                    case SessionModel.TariffChanges:
+                        return (UInt16) Changes.Count;
+
+                    case SessionModel.Pad2:
+                        return 0;
+
+                    case SessionModel.LastChangeTime:
+                    case SessionModel.LastChangeTime + 1:
+                        return Word(Changes.Count > 0 ? (UInt64) Changes[^1].Timestamp.ToUnixTimeSeconds() : 0,
+                                    2, point - SessionModel.LastChangeTime);
+
+                    case >= SessionModel.LastChangeValue and < SessionModel.LastChangeValue + 4:
+                        return Word(Changes.Count > 0 ? (UInt64) Math.Round(Changes[^1].Value * 1_000_000m, MidpointRounding.AwayFromZero) : 0,
+                                    4, point - SessionModel.LastChangeValue);
+
                     default:
                         // What this connection wrote for its next command.
                         return point >= 0 && point < SessionModel.Length
@@ -499,6 +561,25 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                 }
 
             }
+
+            /// <summary>
+            /// The readings at a change of the tariff of the running session,
+            /// or of the stopped one whose document is here.
+            /// </summary>
+            private IReadOnlyList<TariffChangeReading> Changes
+                => changes ??= current?.TariffChanges ?? last?.TariffChangeReadings ?? [];
+
+            private IReadOnlyList<TariffChangeReading>? changes;
+
+            /// <summary>
+            /// One of the registers of a number that takes several, the high
+            /// word first.
+            /// </summary>
+            private static UInt16 Word(UInt64  Value,
+                                       Int32   Registers,
+                                       Int32   Index)
+
+                => (UInt16) (Value >> (16 * (Registers - 1 - Index)));
 
             /// <summary>
             /// The public key the running session will be signed with, or the

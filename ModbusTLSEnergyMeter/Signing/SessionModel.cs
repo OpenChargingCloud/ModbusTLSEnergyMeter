@@ -43,7 +43,14 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         /// <summary>
         /// End the charging session that is running, into one signed document.
         /// </summary>
-        Stop   = 2
+        Stop   = 2,
+
+        /// <summary>
+        /// Take a reading inside the charging session that is running, where
+        /// its tariff changes - now, or at the moment the "at" points say - and
+        /// with what this connection wrote before as the tariff from there on.
+        /// </summary>
+        TariffChange  = 3
 
     }
 
@@ -127,7 +134,12 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         /// <summary>
         /// The command register was written with a number that is no command.
         /// </summary>
-        UnknownCommand    = 9
+        UnknownCommand    = 9,
+
+        /// <summary>
+        /// One more reading would not fit into the session's document.
+        /// </summary>
+        TooManyReadings   = 10
 
     }
 
@@ -174,7 +186,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         // Where each field is, counted from the first register after the
         // model's id and length - as SunSpec counts the points of a model.
 
-        /// <summary>The command register: 1 start, 2 stop. It reads 0.</summary>
+        /// <summary>The command register: 1 start, 2 stop, 3 a reading at a change of the tariff. It reads 0.</summary>
         public const UInt16  Command            = 0;
 
         /// <summary>The state of the model, for everybody: 0 none, 1 running, 2 stopped.</summary>
@@ -190,7 +202,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         public const UInt16  ErrorText          = 4;
         public const UInt16  ErrorTextLength    = 64;
 
-        /// <summary>The session id of whoever starts or stops: for a start, what the session is to be known by; for a stop, the session that is meant.</summary>
+        /// <summary>The session id of whoever starts or stops: for a start, what the session is to be known by; for a stop or a change of the tariff, the session that is meant.</summary>
         public const UInt16  SessionId          = 68;
         public const UInt16  SessionIdLength    = 32;
 
@@ -210,7 +222,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         public const UInt16  ChargePointId               = 156;
         public const UInt16  ChargePointIdLength         = 40;
 
-        /// <summary>OCMF "TT": the tariff.</summary>
+        /// <summary>OCMF "TT": the tariff - for a start the session's, for a change of the tariff the one in force from that reading on.</summary>
         public const UInt16  TariffText                  = 196;
         public const UInt16  TariffTextLength            = 128;
 
@@ -231,10 +243,32 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         public const UInt16  Document                    = 2958;
         public const UInt16  DocumentRegisters           = 8192;
 
+        // Points that came with the readings at a change of the tariff, after
+        // the document so that none of the points before moved: a station
+        // that knew the model before finds everything where it was.
+
+        /// <summary>When command 3 is to take its reading: UTC seconds since 1970, high word first; 0 for at once.</summary>
+        public const UInt16  At                          = Document + DocumentRegisters;
+
+        /// <summary>When the reading commanded for later is due, in UTC seconds; 0 when none is.</summary>
+        public const UInt16  Pending                     = At + 2;
+
+        /// <summary>How many readings at a change of the tariff the running session, or the stopped one whose document is here, has.</summary>
+        public const UInt16  TariffChanges               = Pending + 2;
+
+        /// <summary>Padding, which reads 0.</summary>
+        public const UInt16  Pad2                        = TariffChanges + 1;
+
+        /// <summary>When the last of those readings was taken, in UTC seconds; 0 when there is none.</summary>
+        public const UInt16  LastChangeTime              = Pad2 + 1;
+
+        /// <summary>What the meter stood at then, in mWh (kWh times a million), as an unsigned 64-bit number, high word first.</summary>
+        public const UInt16  LastChangeValue             = LastChangeTime + 2;
+
         /// <summary>
         /// How many registers follow the model's length register.
         /// </summary>
-        public const UInt16  Length                      = Document + DocumentRegisters;
+        public const UInt16  Length                      = LastChangeValue + 4;
 
         /// <summary>
         /// Every register a command is given, and the command register: what
@@ -247,7 +281,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
             (Identification,      IdentificationLength),
             (ChargePointIdType,   ChargePointIdTypeLength),
             (ChargePointId,       ChargePointIdLength),
-            (TariffText,          TariffTextLength)
+            (TariffText,          TariffTextLength),
+            (At,                  2)
         ];
 
         #endregion

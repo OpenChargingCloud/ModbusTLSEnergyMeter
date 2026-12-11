@@ -58,7 +58,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
     /// over Modbus/TLS at the end. Every document is checked by ChargyCore and
     /// not by anything written here.
     /// </remarks>
-    public class SessionModelTests
+    public partial class SessionModelTests
     {
 
         #region Data
@@ -101,6 +101,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
         public void TearDown()
         {
 
+            signer?.Dispose();
             device?.Dispose();
 
             if (workingDirectory is not null && Directory.Exists(workingDirectory))
@@ -428,6 +429,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
 
             var document  = await connection.Document();
 
+            signer!.Dispose();
             signer        = SignerOn(new SunSpecBackendFactory(device!), Path.Combine(workingDirectory!, "sessions"));
             var restarted = await StationOn(await ModelBehind(new SunSpecBackendFactory(device!)));
 
@@ -480,7 +482,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
         {
 
             var image  = AnImage.IntegerMeter(40000, 1575, unchecked((Int16) 0x8000));
-            var signed = new SessionSigner(
+            using var signed = new SessionSigner(
                              new ChargingSessions(Path.Combine(workingDirectory!, "other")),
                              keys!,
                              await EnergyOf(image),
@@ -586,15 +588,20 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
         #region (private) Helpers
 
         private SessionSigner SignerOn(IModbusBackendFactory  Device,
-                                       String                 Path)
+                                       String                 Path,
+                                       TimeProvider?          Clock      = null,
+                                       Action<String>?        OnTaken    = null,
+                                       Action<String>?        OnMissed   = null)
 
             => new (
-                   new ChargingSessions(Path),
+                   new ChargingSessions(Path, Clock),
                    keys!,
                    EnergyOf(Device).GetAwaiter().GetResult(),
                    () => new MeterDescription("meter-session-001", "1.0", "SunSpec 3-Phase Meter (M213)"),
                    () => false,
-                   () => { }
+                   () => { },
+                   OnTaken,
+                   OnMissed
                );
 
         private static async Task<Func<Task<Decimal>>> EnergyOf(IModbusBackendFactory Device)
@@ -721,6 +728,27 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
 
             public Task<String> Document()
                 => Text(SessionModel.DocumentLength, SessionModel.Document);
+
+            /// <summary>
+            /// Some points of the model, counted as SunSpec counts them.
+            /// </summary>
+            public Task<UInt16[]> Points(UInt16 Offset, UInt16 Count)
+                => Read(At(Offset), Count);
+
+            /// <summary>
+            /// A number of several registers, the high word first.
+            /// </summary>
+            public async Task<UInt64> Number(UInt16 Offset, UInt16 Count)
+                => (await Points(Offset, Count)).Aggregate(0UL, (value, register) => value << 16 | register);
+
+            /// <summary>
+            /// When command 3 is to take its reading.
+            /// </summary>
+            public Task<ModbusExceptionCode?> GiveAt(DateTimeOffset? Moment)
+            {
+                var seconds = Moment is DateTimeOffset moment ? (UInt32) moment.ToUnixTimeSeconds() : 0U;
+                return Write(At(SessionModel.At), [ (UInt16) (seconds >> 16), (UInt16) seconds ]);
+            }
 
             /// <summary>
             /// A text behind its length, read in as many requests as it takes -
