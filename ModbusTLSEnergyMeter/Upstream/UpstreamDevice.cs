@@ -102,6 +102,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Upstream
         public static readonly TimeSpan  DefaultRetryAfter  = TimeSpan.FromSeconds(3);
 
         private readonly SemaphoreSlim                                                              gate        = new (1, 1);
+        private readonly Lock                                                                       statusLock  = new();
         private readonly Func<(UpstreamIdentity? Identity, String? Why)>                           identityOf;
         private readonly Func<X509Certificate2?, X509Chain?, SslPolicyErrors, UpstreamJudgement>  judge;
         private readonly TimeProvider                                                               timeProvider;
@@ -109,6 +110,9 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Upstream
 
         private UpstreamConnection?  connection;
         private UpstreamIdentity?    shownAs;
+        private JObject?             shownAsJSON;
+        private String?              protocol;
+        private String?              cipherSuite;
         private DateTimeOffset       triedAt   = DateTimeOffset.MinValue;
         private String               state     = "notConnected";
         private DateTimeOffset       since;
@@ -135,7 +139,13 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Upstream
         /// "untrusted", "refused", "noIdentity", "noAnswer".
         /// </summary>
         public String                 State
-            => state;
+        {
+            get
+            {
+                lock (statusLock)
+                    return state;
+            }
+        }
 
         #endregion
 
@@ -187,6 +197,9 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Upstream
                                                       ReadOnlyMemory<Byte>  RequestPDU,
                                                       CancellationToken     CancellationToken)
         {
+
+            if (RequestPDU.IsEmpty)
+                return ModbusPDU.BuildException((ModbusFunctionCodes) 0, ModbusExceptionCode.IllegalFunction);
 
             var request  = RequestPDU.ToArray();
             var function = (ModbusFunctionCodes) request[0];
@@ -246,25 +259,27 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Upstream
         /// what, as whom, and what its certificate was judged.
         /// </summary>
         public JObject StatusJSON()
-
-            => new (
-                   new JProperty("server",      Configuration.Server),
-                   new JProperty("unit",        Configuration.Unit),
-                   new JProperty("tls",         Configuration.TLS),
-                   new JProperty("state",       state),
-                   new JProperty("since",       since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
-                   new JProperty("error",       error),
-                   new JProperty("protocol",    connection?.Protocol?.ToString()),
-                   new JProperty("cipherSuite", connection?.CipherSuite),
-                   new JProperty("identity",    shownAs?.ToJSON()),
-                   new JProperty("judged",      judged is null
-                                                    ? null
-                                                    : new JObject(
-                                                          new JProperty("accepted",  judged.Accepted),
-                                                          new JProperty("outcome",   judged.Outcome),
-                                                          new JProperty("why",       judged.Why)
-                                                      ))
-               );
+        {
+            lock (statusLock)
+                return new (
+                           new JProperty("server",      Configuration.Server),
+                           new JProperty("unit",        Configuration.Unit),
+                           new JProperty("tls",         Configuration.TLS),
+                           new JProperty("state",       state),
+                           new JProperty("since",       since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")),
+                           new JProperty("error",       error),
+                           new JProperty("protocol",    protocol),
+                           new JProperty("cipherSuite", cipherSuite),
+                           new JProperty("identity",    shownAsJSON?.DeepClone()),
+                           new JProperty("judged",      judged is null
+                                                            ? null
+                                                            : new JObject(
+                                                                  new JProperty("accepted",  judged.Accepted),
+                                                                  new JProperty("outcome",   judged.Outcome),
+                                                                  new JProperty("why",       judged.Why)
+                                                              ))
+                       );
+        }
 
         #endregion
 
@@ -314,10 +329,20 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Upstream
                                        CancellationToken
                                    );
 
-                shownAs?.Dispose();
-                shownAs  = identity;
+                var identitySnapshot = identity?.ToJSON();
+                var previousIdentity = shownAs;
+
+                lock (statusLock)
+                {
+                    shownAs      = identity;
+                    shownAsJSON  = identitySnapshot;
+                    protocol     = connection.Protocol?.ToString();
+                    cipherSuite  = connection.CipherSuite;
+                    judged       = judgement;
+                }
+
+                previousIdentity?.Dispose();
                 identity = null;
-                judged   = judgement;
 
                 return true;
 
@@ -328,12 +353,14 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Upstream
             }
             catch (Exception) when (judgement is { Accepted: false })
             {
-                judged = judgement;
+                lock (statusLock)
+                    judged = judgement;
                 Became("untrusted", $"The meter at {Configuration.Server} is not believed: {judgement.Why ?? judgement.Outcome}");
             }
             catch (AuthenticationException e)
             {
-                judged = judgement;
+                lock (statusLock)
+                    judged = judgement;
                 Became("refused", $"The TLS handshake with the meter at {Configuration.Server} failed: {e.GetBaseException().Message}");
             }
             catch (Exception e) when (e is SocketException or IOException or OperationCanceledException or TimeoutException)
@@ -366,6 +393,12 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Upstream
             connection = null;
             triedAt    = timeProvider.GetUtcNow();
 
+            lock (statusLock)
+            {
+                protocol    = null;
+                cipherSuite = null;
+            }
+
         }
 
         #endregion
@@ -380,20 +413,28 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Upstream
                             String?  Error)
         {
 
-            if (state != State || error != Error)
-                since = timeProvider.GetUtcNow();
+            Boolean announce;
+            String  news;
 
-            state = State;
-            error = Error;
+            lock (statusLock)
+            {
 
-            var news = Error ?? $"The meter at {Configuration.Server} answers, over {(Configuration.TLS ? "Modbus/TLS" : "Modbus/TCP")}.";
+                if (state != State || error != Error)
+                    since = timeProvider.GetUtcNow();
 
-            if (news == lastSaid)
-                return;
+                state = State;
+                error = Error;
 
-            lastSaid = news;
+                news     = Error ?? $"The meter at {Configuration.Server} answers, over {(Configuration.TLS ? "Modbus/TLS" : "Modbus/TCP")}.";
+                announce = news != lastSaid;
 
-            said(news, Error is not null);
+                if (announce)
+                    lastSaid = news;
+
+            }
+
+            if (announce)
+                said(news, Error is not null);
 
         }
 
@@ -429,8 +470,17 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Upstream
             try
             {
                 await Drop();
-                shownAs?.Dispose();
-                shownAs = null;
+
+                UpstreamIdentity? previous;
+
+                lock (statusLock)
+                {
+                    previous    = shownAs;
+                    shownAs     = null;
+                    shownAsJSON = null;
+                }
+
+                previous?.Dispose();
             }
             finally
             {

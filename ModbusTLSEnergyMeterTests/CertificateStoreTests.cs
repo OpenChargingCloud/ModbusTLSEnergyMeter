@@ -341,6 +341,54 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
         #endregion
 
 
+        #region ExpiryWarning_IsNotRepeatedEveryMinute()
+
+        /// <summary>
+        /// Checking the certificates every minute warns once per day when one is
+        /// about to run out, rather than flooding the log every minute.
+        /// </summary>
+        [Test]
+        public async Task ExpiryWarning_IsNotRepeatedEveryMinute()
+        {
+
+            var expiring = Path.Combine(directory!, "expiring.pfx");
+            var now      = DateTimeOffset.UtcNow;
+
+            using (var key = ECDsa.Create(ECCurve.NamedCurves.nistP256))
+            using (var cert = new CertificateRequest("CN=expiring-meter", key, HashAlgorithmName.SHA256)
+                                  .CreateSelfSigned(now.AddDays(-10), now.AddDays(5)))
+            {
+                File.WriteAllBytes(expiring, cert.Export(X509ContentType.Pkcs12, "demo"));
+            }
+
+            await using var meter = new ModbusTLSEnergyMeter(
+                                        SerialNumber:       "meter-expiry-001",
+                                        ServerPfxPath:      expiring,
+                                        ServerPfxPassword:  "demo",
+                                        ClientCACertPath:   Path.Combine(directory!, "pki", "issuing-clients-ca.crt"),
+                                        ListenAddress:      NetIPAddress.Loopback,
+                                        ListenPort:         TestPorts.Free(),
+                                        HTTPHostname:       IPv4Address.Localhost,
+                                        HTTPPort:           TestPorts.Free(),
+                                        DataPath:           Path.Combine(directory!, "data-expiry"),
+                                        ConfigFile:         new WWCPConfigFile(Path.Combine(directory!, "configuration-expiry.json")),
+                                        LogToConsole:       false
+                                    );
+
+            meter.CheckTheCertificates();
+            meter.CheckTheCertificates();
+            meter.CheckTheCertificates();
+
+            var warnings = meter.Log.Recent(100, Tag: "certificates")
+                                     .Count(entry => entry.Message.Contains("runs out on", StringComparison.Ordinal));
+
+            Assert.That(warnings, Is.EqualTo(1), "three checks in the same day should produce one warning, not three");
+
+        }
+
+        #endregion
+
+
         #region (private) NewMeter() / AnIdentity(Name) / Meta(...)
 
         /// <summary>

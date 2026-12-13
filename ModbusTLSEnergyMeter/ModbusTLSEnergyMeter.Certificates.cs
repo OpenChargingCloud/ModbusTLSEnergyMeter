@@ -60,6 +60,9 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
         /// </summary>
         public static readonly TimeSpan CertificateExpiryWarning     = TimeSpan.FromDays(21);
 
+        private readonly       Lock                                            expiryWarningLock = new();
+        private readonly       Dictionary<String, (String EntryId, Int32 Days)> lastExpiryWarning = new();
+
         #endregion
 
         #region (private) StartWatchingTheCertificates()
@@ -133,7 +136,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
         /// Grumble about what a listener shows when it is running out and
         /// nothing is lined up to follow it.
         /// </summary>
-        private void CheckTheCertificates()
+        internal void CheckTheCertificates()
         {
 
             var now = TimeProvider.GetUtcNow();
@@ -148,6 +151,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
 
                     var shown = shownBy.Choose();
 
+                    var remaining = shown is not null ? shown.Chain.Certificate.NotAfter - now : (TimeSpan?) null;
+
                     // Only worth saying when nothing else is lined up to take
                     // over: a certificate running out next week with its
                     // successor already in the store is not a problem, it is
@@ -156,12 +161,33 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
                     if (shown is not null &&
                         !shown.IsCarrier  &&
                         MeterListeners.NextFor(Certificates, listener, now) is null &&
-                        shown.Chain.Certificate.NotAfter - now < CertificateExpiryWarning)
+                        remaining < CertificateExpiryWarning)
                     {
-                        Log.Warning(
-                            $"The {listener} certificate runs out on {shown.Chain.Certificate.NotAfter:yyyy-MM-dd} and nothing has been put in to follow it.",
-                            "certificates", listener
-                        );
+
+                        // Said once per day per certificate rather than every
+                        // minute the timer ticks, so that a warning stays
+                        // readable instead of flooding the log.
+                        var key = (shown.Entry.Id, (Int32) Math.Floor(remaining.Value.TotalDays));
+                        Boolean shouldWarn;
+
+                        lock (expiryWarningLock)
+                        {
+                            shouldWarn = !lastExpiryWarning.TryGetValue(listener, out var previous) || previous != key;
+                            if (shouldWarn)
+                                lastExpiryWarning[listener] = key;
+                        }
+
+                        if (shouldWarn)
+                            Log.Warning(
+                                $"The {listener} certificate runs out on {shown.Chain.Certificate.NotAfter:yyyy-MM-dd} and nothing has been put in to follow it.",
+                                "certificates", listener
+                            );
+
+                    }
+                    else
+                    {
+                        lock (expiryWarningLock)
+                            lastExpiryWarning.Remove(listener);
                     }
 
                 }
@@ -196,7 +222,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
             {
 
                 if (signingKeys.EnsureIdentity() is MeterKey made)
-                    Log.Notice(
+                    Log.Metrological(
+                        MeterLogLevel.Notice,
                         $"No signing key yet, so this meter made itself one: '{made.Id}' ({made.Algorithm}), " +
                         $"fingerprint {made.Fingerprint}. It is the identity of this meter and does not change.",
                         "signing"

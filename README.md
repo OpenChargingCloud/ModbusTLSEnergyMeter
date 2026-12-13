@@ -293,7 +293,7 @@ they are named here because a role may name them.
 
 | Resource | read | edit | run |
 |----------|------|------|-----|
-| `meter` | the readings, the registers, the signed readings, the sessions, the meter in front of which it stands | the meter mode, clearing the energy counters, the meter in front of which it stands, registers written at the command line | starting and stopping a session |
+| `meter` | the readings, the registers, the sessions, the meter in front of which it stands | the meter mode, clearing the energy counters, the meter in front of which it stands, registers written at the command line | starting and stopping a session, tariff-change readings, signing a fiscal reading |
 | `configuration` | what the node is made of | | |
 | `dns` | the name servers | changing them | looking a name up |
 | `nts` | the time servers, and the clock | changing them | asking one: `sync`, `test` |
@@ -393,21 +393,21 @@ mean the group they were moved into.
 | `POST /api/v1/certificates/requests` | make a key and its signing request: `{"subject", "usages", "reachableAs", "algorithm", "label"}`; the keys that wait are in `GET /api/v1/certificates`, under `requests` |
 | `POST /api/v1/certificates/requests/answer` | `{"pem": ...}`, the signed certificate coming back, found its key by its public key |
 | `DELETE /api/v1/certificates/requests/{id}` | take a key that waits away |
-| `GET  /api/v1/signedMeterValues?format=&key=` | one reading, signed; `ocmf` or `alfen` |
-| `GET  /api/v1/sessions` | the charging session that is running, if one is |
+| `POST /api/v1/signedMeterValues` | one fiscal reading, signed: `{"format": "ocmf"\|"alfen", "key": "..."}` (needs `meter:run`; `GET` with query parameters is still accepted for existing callers) |
+| `GET  /api/v1/sessions` | the charging session that is running, if one is, and the last stopped session until the next begins |
 | `POST /api/v1/sessions/start` | begin one; answers with the time and the public key |
 | `POST /api/v1/sessions/stop` | end it; answers with one OCMF document holding all its readings |
 | `POST /api/v1/sessions/tariff-change` | a reading inside it where the tariff changes, now or at `at`; signed at the stop |
 | `GET  /api/v1/keys` | the signing keys, without their private halves |
-| `POST /api/v1/keys` | make one: `{"algorithm": "Ed448"}` |
-| `PUT  /api/v1/keys/{id}/default` | sign with this one from now on |
-| `DELETE /api/v1/keys/{id}` | throw one away, with everything it could still prove |
+| `POST /api/v1/keys` | make one: `{"algorithm": "Ed448"}` (recorded in the metrological log book) |
+| `PUT  /api/v1/keys/{id}/default` | sign with this one from now on (recorded in the metrological log book) |
+| `DELETE /api/v1/keys/{id}` | throw one away, with everything it could still prove (recorded in the metrological log book; 404 when unknown) |
 | `GET  /api/v1/accounts` | who may sign in, and the roles that can be given out |
-| `POST /api/v1/accounts` | make one; leaving out the password gets one the meter made |
+| `POST /api/v1/accounts` | make one; leaving out the password gets one the meter made (recorded in the metrological log book) |
 | `GET  /api/v1/accounts/roles` | what each role is called and what it grants |
-| `PUT  /api/v1/accounts/{id}/role` | `{"role": "viewer"}` |
-| `PUT  /api/v1/accounts/{id}/password` | a new password for somebody who lost theirs |
-| `DELETE /api/v1/accounts/{id}` | take an account away |
+| `PUT  /api/v1/accounts/{id}/role` | `{"role": "viewer"}` (recorded in the metrological log book) |
+| `PUT  /api/v1/accounts/{id}/password` | a new password for somebody who lost theirs (recorded in the metrological log book) |
+| `DELETE /api/v1/accounts/{id}` | take an account away (recorded in the metrological log book) |
 | `GET  /api/v1/logs?limit=&after=&tag=` | what happened, newest last |
 | `GET  /api/v1/logs/verify` | walk the log book on disk and check every line |
 | `GET  /api/v1/events` | the log as a Server-Sent Events stream |
@@ -754,7 +754,7 @@ shown to have come from it.
 ### A reading on its own
 
 ```bash
-curl -b jar "http://127.0.0.1:2351/api/v1/signedMeterValues?format=ocmf"
+curl -b jar -X POST http://127.0.0.1:2351/api/v1/signedMeterValues -H 'Content-Type: application/json' -d '{"format":"ocmf"}'
 ```
 
 ```json

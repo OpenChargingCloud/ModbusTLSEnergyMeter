@@ -462,10 +462,11 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
 
         #region Data
 
-        private readonly Lock    countersLock = new();
-        private readonly String  countersPath;
-        private readonly String  sessionPath;
-        private readonly String  lastPath;
+        private readonly Lock             countersLock = new();
+        private readonly String           countersPath;
+        private readonly String           sessionPath;
+        private readonly String           lastPath;
+        private readonly Action<String>?  onWriteError;
 
         private UInt64           transactions;
         private UInt64           fiscals;
@@ -505,12 +506,15 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         /// </summary>
         /// <param name="Path">The directory it lives in.</param>
         /// <param name="TimeProvider">Where it reads the time.</param>
-        public ChargingSessions(String         Path,
-                                TimeProvider?  TimeProvider   = null)
+        /// <param name="OnWriteError">Told when writing a session or counter file fails.</param>
+        public ChargingSessions(String           Path,
+                                TimeProvider?    TimeProvider   = null,
+                                Action<String>?  OnWriteError   = null)
         {
 
             this.Path          = System.IO.Path.GetFullPath(Path);
             this.TimeProvider  = TimeProvider ?? System.TimeProvider.System;
+            this.onWriteError  = OnWriteError;
             this.countersPath  = System.IO.Path.Combine(this.Path, "counters.json");
             this.sessionPath   = System.IO.Path.Combine(this.Path, "session.json");
             this.lastPath      = System.IO.Path.Combine(this.Path, "last.json");
@@ -805,11 +809,12 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                 File.Move(temporary, lastPath, overwrite: true);
 
             }
-            catch
+            catch (Exception e)
             {
                 // A document that could not be written down is one a restart
                 // would lose. Whoever stopped the session has it already, or
                 // can read it until the meter is restarted.
+                onWriteError?.Invoke($"The document of the last charging session could not be written down: {e.Message}");
             }
 
         }
@@ -846,11 +851,12 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                 File.Move(temporary, sessionPath, overwrite: true);
 
             }
-            catch
+            catch (Exception e)
             {
                 // A session that could not be written down is one a restart
                 // would lose. Worth nothing stopping for, and the meter goes on
                 // measuring it either way.
+                onWriteError?.Invoke($"The running charging session could not be written down: {e.Message}");
             }
 
         }
@@ -864,19 +870,24 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
 
             try
             {
+                var temporary = countersPath + ".new";
+
                 File.WriteAllText(
-                    countersPath,
+                    temporary,
                     new JObject(
                         new JProperty("transactions",  transactions),
                         new JProperty("fiscals",       fiscals)
                     ).ToString()
                 );
+
+                File.Move(temporary, countersPath, overwrite: true);
             }
-            catch
+            catch (Exception e)
             {
                 // A counter that could not be written is a counter that will
                 // repeat itself after a restart. Worth nothing stopping for, and
                 // visible in the documents when it happens.
+                onWriteError?.Invoke($"The session pagination counters could not be written down: {e.Message}");
             }
 
         }

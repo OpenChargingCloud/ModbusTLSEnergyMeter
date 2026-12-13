@@ -41,6 +41,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
         /// </remarks>
         public static readonly TimeSpan SaveCountersEvery = TimeSpan.FromSeconds(10);
 
+        private readonly       Lock     stateSaveLock     = new();
+
         #endregion
 
         #region (private) StatePath
@@ -131,30 +133,33 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
         internal void SaveTheEnergyCounters()
         {
 
-            try
+            lock (stateSaveLock)
             {
+                try
+                {
 
-                var (imported, exported, scaleFactor) = Device.EnergyCounters;
+                    var (imported, exported, scaleFactor) = Device.EnergyCounters;
 
-                var json = new JObject(
-                               new JProperty("importedWh",   imported),
-                               new JProperty("exportedWh",   exported),
-                               new JProperty("scaleFactor",  scaleFactor),
-                               new JProperty("savedAt",      TimeProvider.GetUtcNow().UtcDateTime.ToString("o"))
-                           );
+                    var json = new JObject(
+                                   new JProperty("importedWh",   imported),
+                                   new JProperty("exportedWh",   exported),
+                                   new JProperty("scaleFactor",  scaleFactor),
+                                   new JProperty("savedAt",      TimeProvider.GetUtcNow().UtcDateTime.ToString("o"))
+                               );
 
-                // Written beside and moved into place, so that a process dying
-                // mid-write leaves the previous counters rather than half of
-                // the new ones.
-                var temporary = StatePath + ".new";
+                    // Written beside and moved into place, so that a process dying
+                    // mid-write leaves the previous counters rather than half of
+                    // the new ones.
+                    var temporary = StatePath + ".new";
 
-                File.WriteAllText(temporary, json.ToString());
-                File.Move(temporary, StatePath, overwrite: true);
+                    File.WriteAllText(temporary, json.ToString());
+                    File.Move(temporary, StatePath, overwrite: true);
 
-            }
-            catch (Exception e)
-            {
-                Log.Warning($"The energy counters could not be written down: {e.Message}", "meter");
+                }
+                catch (Exception e)
+                {
+                    Log.Warning($"The energy counters could not be written down: {e.Message}", "meter");
+                }
             }
 
         }

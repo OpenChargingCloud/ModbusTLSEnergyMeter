@@ -310,25 +310,57 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
 
                 // Looked at before the session is taken away, so that a refusal
                 // leaves it running rather than losing it.
-                if (Sessions.Current is ChargingSession open)
+                if (Sessions.Current is not ChargingSession open)
+                    return SessionAnswer<SignedSession>.Refused(SessionRefusalKind.NotRunning,
+                                                                "No charging session is running here, so there is nothing to stop.");
+
+                if (!String.IsNullOrWhiteSpace(StationSessionId) &&
+                    open.Parameters.StationSessionId != StationSessionId.Trim())
+                {
+                    return SessionAnswer<SignedSession>.Refused(SessionRefusalKind.NotThisSession,
+                                                                $"The session running here is '{open.Parameters.StationSessionId ?? "(none given)"}', " +
+                                                                $"not '{StationSessionId.Trim()}'. It is still running.");
+                }
+
+                if (stopValue < open.LastValue)
+                    return SessionAnswer<SignedSession>.Refused(SessionRefusalKind.CounterBackwards,
+                                                                $"This session {(open.TariffChanges.Count > 0 ? "was last read" : "started")} at {open.LastValue} kWh and the meter now stands at " +
+                                                                $"{stopValue} kWh, so stopping it would report less energy than none. " +
+                                                                 "The counter has gone backwards - cleared, or lost further than the last time " +
+                                                                 "it was written down. The session is still running and can be stopped once the " +
+                                                                 "counter passes where it began.");
+
+                // The key the session began with, not whatever is the identity
+                // now: a document whose two readings were signed by different
+                // keys is not one document. Checked before the session is taken
+                // away, so that a missing key or a signing failure leaves it
+                // running rather than losing it.
+                var key = Keys.Get(open.KeyId);
+
+                if (key is null)
+                    return SessionAnswer<SignedSession>.Refused(SessionRefusalKind.NoKey,
+                                                                $"The key '{open.KeyId}' this session was started with is gone, " +
+                                                                 "so the session cannot be signed as one document.");
+
+                var now = Sessions.TimeProvider.GetUtcNow();
+
+                String document;
+
+                try
                 {
 
-                    if (!String.IsNullOrWhiteSpace(StationSessionId) &&
-                        open.Parameters.StationSessionId != StationSessionId.Trim())
-                    {
-                        return SessionAnswer<SignedSession>.Refused(SessionRefusalKind.NotThisSession,
-                                                                    $"The session running here is '{open.Parameters.StationSessionId ?? "(none given)"}', " +
-                                                                    $"not '{StationSessionId.Trim()}'. It is still running.");
-                    }
+                    document = OCMFWriter.Build(
+                                   Keys,
+                                   key,
+                                   Payload($"T{Sessions.NextTransaction()}", PeriodsOf(open)),
+                                   ReadingsOf(open, now, stopValue)
+                               );
 
-                    if (stopValue < open.LastValue)
-                        return SessionAnswer<SignedSession>.Refused(SessionRefusalKind.CounterBackwards,
-                                                                    $"This session {(open.TariffChanges.Count > 0 ? "was last read" : "started")} at {open.LastValue} kWh and the meter now stands at " +
-                                                                    $"{stopValue} kWh, so stopping it would report less energy than none. " +
-                                                                     "The counter has gone backwards - cleared, or lost further than the last time " +
-                                                                     "it was written down. The session is still running and can be stopped once the " +
-                                                                     "counter passes where it began.");
-
+                }
+                catch (Exception e)
+                {
+                    return SessionAnswer<SignedSession>.Refused(SessionRefusalKind.SigningFailed,
+                                                                $"That session could not be signed: {e.Message}");
                 }
 
                 if (!Sessions.TryStop(out var session, out var problem))
@@ -342,56 +374,27 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                     onMissed($"The reading at a change of the tariff due at {dropped.At.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z was not taken: " +
                              $"the charging session '{session.Id}' was stopped before.");
 
-                // The key the session began with, not whatever is the identity
-                // now: a document whose two readings were signed by different
-                // keys is not one document.
-                var key = Keys.Get(session.KeyId);
+                saveCounters();
 
-                if (key is null)
-                    return SessionAnswer<SignedSession>.Refused(SessionRefusalKind.NoKey,
-                                                                $"The key '{session.KeyId}' this session was started with is gone, " +
-                                                                 "so the session cannot be signed as one document.");
+                var (publicKey, encoding) = MeterPublicKey.ForOCMF(key);
 
-                var now = Sessions.TimeProvider.GetUtcNow();
+                var signed = new SignedSession(
+                                 session.Id,
+                                 session.Parameters.StationSessionId,
+                                 session.StartedAt,
+                                 now,
+                                 session.StartValue,
+                                 stopValue,
+                                 document,
+                                 key.Id,
+                                 publicKey,
+                                 encoding,
+                                 [ .. session.TariffChanges ]
+                             );
 
-                try
-                {
+                Sessions.Keep(signed);
 
-                    var document = OCMFWriter.Build(
-                                       Keys,
-                                       key,
-                                       Payload($"T{Sessions.NextTransaction()}", PeriodsOf(session)),
-                                       ReadingsOf(session, now, stopValue)
-                                   );
-
-                    saveCounters();
-
-                    var (publicKey, encoding) = MeterPublicKey.ForOCMF(key);
-
-                    var signed = new SignedSession(
-                                     session.Id,
-                                     session.Parameters.StationSessionId,
-                                     session.StartedAt,
-                                     now,
-                                     session.StartValue,
-                                     stopValue,
-                                     document,
-                                     key.Id,
-                                     publicKey,
-                                     encoding,
-                                     [ .. session.TariffChanges ]
-                                 );
-
-                    Sessions.Keep(signed);
-
-                    return SessionAnswer<SignedSession>.Done(signed);
-
-                }
-                catch (Exception e)
-                {
-                    return SessionAnswer<SignedSession>.Refused(SessionRefusalKind.SigningFailed,
-                                                                $"That session could not be signed: {e.Message}");
-                }
+                return SessionAnswer<SignedSession>.Done(signed);
 
             }
             finally

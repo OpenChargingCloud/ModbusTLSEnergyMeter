@@ -29,6 +29,8 @@ using org.GraphDefined.Vanaheimr.Hermod.SunSpecModbusTLS.Common;
 
 using cloud.charging.open.EnergyMeters.ModbusTLS.Signing;
 
+using LogLevel = cloud.charging.open.protocols.WWCP.Node.Logging.LogLevel;
+
 #endregion
 
 namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
@@ -57,7 +59,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
         private void RegisterSignedValueTemplates()
         {
 
-            AddHandler(HTTPPath.Root + "v1/signedMeterValues",   GetSignedMeterValue,  HTTPMethod.GET);
+            AddHandler(HTTPPath.Root + "v1/signedMeterValues",   GetSignedMeterValue,   HTTPMethod.GET);
+            AddHandler(HTTPPath.Root + "v1/signedMeterValues",   PostSignedMeterValue,  HTTPMethod.POST);
 
             AddHandler(HTTPPath.Root + "v1/sessions",            GetSession,           HTTPMethod.GET);
             AddHandler(HTTPPath.Root + "v1/sessions/start",      PostSessionStart,     HTTPMethod.POST);
@@ -74,27 +77,69 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
         #endregion
 
 
-        #region (private) GetSignedMeterValue(Request)
+        #region (private) GetSignedMeterValue / PostSignedMeterValue / SignFiscalReading
 
         /// <summary>
-        /// GET /api/v1/signedMeterValues?format=ocmf|alfen&amp;key={id}: what
-        /// this meter stands at, signed.
+        /// GET /api/v1/signedMeterValues?format=ocmf|alfen&amp;key={id}: kept for
+        /// existing callers; signing advances the fiscal counter and therefore
+        /// requires meter:run.
         /// </summary>
-        /// <remarks>
-        /// A reading that belongs to no charging session - OCMF calls that a
-        /// fiscal reading and counts it in a sequence of its own. What a
-        /// charging session looks like is two of these in one document, and that
-        /// is what /sessions/stop answers with.
-        /// </remarks>
-        private async Task<HTTPResponse> GetSignedMeterValue(HTTPRequest Request)
+        private Task<HTTPResponse> GetSignedMeterValue(HTTPRequest Request)
+
+            => SignFiscalReading(Request,
+                                 CheckCrossSite:  false,
+                                 RequestedFormat: Request.QueryString.GetString("format"),
+                                 RequestedKey:    Request.QueryString.GetString("key"));
+
+        /// <summary>
+        /// POST /api/v1/signedMeterValues with optional {"format": "ocmf"|"alfen", "key": "..."}
+        /// (or query parameters): what this meter stands at, signed as a fiscal reading.
+        /// </summary>
+        private async Task<HTTPResponse> PostSignedMeterValue(HTTPRequest Request)
         {
 
-            if (!TryAuthorize(Request, Permission.Read(MeterAccess.Meter), false, out _, out var refused))
+            String? format = Request.QueryString.GetString("format");
+            String? keyId  = Request.QueryString.GetString("key");
+
+            if (!String.IsNullOrWhiteSpace(Request.HTTPBodyAsUTF8String))
+            {
+                if (!TryParseJSONObject(Request, out var json, out var errorResponse))
+                    return errorResponse;
+
+                if (json["format"] is JToken formatToken && formatToken.Type != JTokenType.Null)
+                {
+                    if (formatToken.Type != JTokenType.String)
+                        return ErrorJSON(Request, HTTPStatusCode.BadRequest, "'format' is a text.");
+                    format = formatToken.Value<String>();
+                }
+
+                if (json["key"] is JToken keyToken && keyToken.Type != JTokenType.Null)
+                {
+                    if (keyToken.Type != JTokenType.String)
+                        return ErrorJSON(Request, HTTPStatusCode.BadRequest, "'key' is a text.");
+                    keyId = keyToken.Value<String>();
+                }
+            }
+
+            return await SignFiscalReading(Request,
+                                           CheckCrossSite:  true,
+                                           RequestedFormat: format,
+                                           RequestedKey:    keyId);
+
+        }
+
+        private async Task<HTTPResponse> SignFiscalReading(HTTPRequest  Request,
+                                                           Boolean      CheckCrossSite,
+                                                           String?      RequestedFormat,
+                                                           String?      RequestedKey)
+        {
+
+            if (!TryAuthorize(Request, Permission.Run(MeterAccess.Meter), CheckCrossSite, out _, out var refused))
                 return refused;
 
-            var format = (Request.QueryString.GetString("format") ?? "ocmf").Trim().ToLowerInvariant();
+            var format = (RequestedFormat ?? "ocmf").Trim().ToLowerInvariant();
 
-            if (!TryGetSigningKey(Request, Request.QueryString.GetString("key"), format, out var key, out var noKey))
+            if (!TryGetSigningKey(Request, RequestedKey, format, out var key, out var noKey))
                 return noKey;
 
             Decimal importedWh;
@@ -515,7 +560,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
 
                 var key = meter.SigningKeys.Create(algorithm, json["note"]?.Value<String>());
 
-                meter.Log.Notice(
+                meter.Log.Metrological(
+                    LogLevel.Notice,
                     $"'{user.Id}' made a new signing key '{key.Id}' ({key.Algorithm}), fingerprint {key.Fingerprint}.",
                     "signing", "web"
                 );
@@ -551,7 +597,11 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
             if (!meter.SigningKeys.SetDefault(id, out var problem))
                 return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.NotFound, problem));
 
-            meter.Log.Notice($"'{user.Id}' made '{id}' the signing identity of this meter.", "signing", "web");
+            meter.Log.Metrological(
+                LogLevel.Notice,
+                $"'{user.Id}' made '{id}' the signing identity of this meter.",
+                "signing", "web"
+            );
 
             return Task.FromResult(JSONResponse(Request, HTTPStatusCode.OK, meter.SigningKeys.ToJSON()));
 
@@ -568,6 +618,9 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
 
             var id = Request.ParsedURLParameters.Length > 0 ? Request.ParsedURLParameters[0] : "";
 
+            if (meter.SigningKeys.Get(id) is null)
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.NotFound, $"There is no signing key '{id}'."));
+
             if (meter.Sessions.Current?.KeyId == id)
                 return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.Conflict,
                                                  $"The running charging session was started with '{id}' and has to be signed with it. " +
@@ -579,7 +632,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
             if (!meter.SigningKeys.TryRemove(id, out var problem, out var notSaved, out var leftBehind))
                 return Task.FromResult(NotChanged(Request, HTTPStatusCode.Conflict, problem, notSaved));
 
-            meter.Log.Warning(
+            meter.Log.Metrological(
+                LogLevel.Warning,
                 $"'{user.Id}' removed the signing key '{id}'. Everything it signed can no longer be checked against this meter.",
                 "signing", "web"
             );
@@ -645,6 +699,16 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
                 Refused = ErrorJSON(Request, HTTPStatusCode.Conflict,
                                     $"OCMF has no name for '{Key.Algorithm}', so a document cannot say what it was signed with. " +
                                     $"Sign with one of: {String.Join(", ", OCMFWriter.SigningAlgorithms)}.");
+                Key = null;
+                return false;
+            }
+
+            if (Format == "alfen" && Key.Algorithm != MeterKeyStore.AlfenAlgorithm)
+            {
+                Refused = ErrorJSON(Request, HTTPStatusCode.Conflict,
+                                    $"The Alfen format carries a 25 byte compressed point and parses no other curve, " +
+                                    $"so '{Key.Id}' ({Key.Algorithm}) cannot sign an Alfen record. " +
+                                    $"Sign with {MeterKeyStore.AlfenAlgorithm}.");
                 Key = null;
                 return false;
             }

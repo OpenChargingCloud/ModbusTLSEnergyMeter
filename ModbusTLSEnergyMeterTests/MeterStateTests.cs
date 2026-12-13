@@ -296,6 +296,31 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
         #endregion
 
 
+        #region ConcurrentCounterSaves_NeverFailOrCorruptTheStateFile()
+
+        /// <summary>
+        /// Saving the energy counters from the timer, a session boundary and an
+        /// orderly stop at the same time never collides on the temporary file.
+        /// </summary>
+        [Test]
+        public async Task ConcurrentCounterSaves_NeverFailOrCorruptTheStateFile()
+        {
+
+            await using var meter = await TestPorts.StartedOnFreshPorts(NewMeter);
+
+            await Task.WhenAll(Enumerable.Range(0, 32).Select(_ => Task.Run(meter.SaveTheEnergyCounters)));
+
+            Assert.Multiple(() => {
+                Assert.That(Said(meter, "meter"), Does.Not.Contain("could not be written down"));
+                Assert.That(File.Exists(StatePath), Is.True);
+                Assert.DoesNotThrow(() => JObject.Parse(File.ReadAllText(StatePath)));
+            });
+
+        }
+
+        #endregion
+
+
         #region (private) Said(Meter, Tag), WriteState(...)
 
         /// <summary>

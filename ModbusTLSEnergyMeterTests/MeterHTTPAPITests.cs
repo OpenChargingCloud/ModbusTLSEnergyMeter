@@ -1636,7 +1636,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
         /// <summary>
         /// What is wrong with the asking itself is answered as it was, whatever
         /// the disk would do: the only signing key of the meter is refused with
-        /// 409, a key that is not there with 409, a request that is not there
+        /// 409, a key that is not there with 404, a request that is not there
         /// with 404 - not with 500.
         /// </summary>
         [Test]
@@ -1660,13 +1660,49 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
                 Assert.That(only,                             Is.EqualTo(HttpStatusCode.Conflict));
                 Assert.That(onlySaid?["error"]?.ToString(),   Does.Contain("only signing key"));
 
-                Assert.That(noKey,                            Is.EqualTo(HttpStatusCode.Conflict));
+                Assert.That(noKey,                            Is.EqualTo(HttpStatusCode.NotFound));
                 Assert.That(noKeySaid?["error"]?.ToString(),  Does.Contain("There is no signing key"));
 
                 Assert.That(noRequest,                        Is.EqualTo(HttpStatusCode.NotFound));
 
                 Assert.That(meter.SigningKeys.Get(identity.Id), Is.Not.Null, "and the identity is where it was");
 
+            });
+
+        }
+
+        #endregion
+
+        #region FiscalSigning_RequiresMeterRun_AndRejectsIncompatibleAlfenKey()
+
+        /// <summary>
+        /// Signing a fiscal reading increments the persisted fiscal counter, so
+        /// POST /api/v1/signedMeterValues requires meter:run (refusing guests
+        /// with 403) and rejects non-secp192r1 keys for Alfen with 409 Conflict.
+        /// </summary>
+        [Test]
+        public async Task FiscalSigning_RequiresMeterRun_AndRejectsIncompatibleAlfenKey()
+        {
+
+            await CreateUserAsync("gwen", "Correct-Horse-1", MeterAccess.Guest);
+
+            using var administrator = await SignInAsAdministrator();
+            using var guest         = await SignIn("gwen", "Correct-Horse-1");
+
+            var p256Key = meter!.SigningKeys.Default!;
+
+            var (guestPost, _)         = await guest.        Call(HttpMethod.Post, "api/v1/signedMeterValues", new { format = "ocmf" });
+            var (guestGet,  _)         = await guest.        Call(HttpMethod.Get,  "api/v1/signedMeterValues?format=ocmf");
+            var (okPost,    ocmfBody)  = await administrator.Call(HttpMethod.Post, "api/v1/signedMeterValues", new { format = "ocmf" });
+            var (badAlfen,  alfenBody) = await administrator.Call(HttpMethod.Post, "api/v1/signedMeterValues", new { format = "alfen", key = p256Key.Id });
+
+            Assert.Multiple(() => {
+                Assert.That(guestPost,                          Is.EqualTo(HttpStatusCode.Forbidden));
+                Assert.That(guestGet,                           Is.EqualTo(HttpStatusCode.Forbidden));
+                Assert.That(okPost,                             Is.EqualTo(HttpStatusCode.OK), ocmfBody?.ToString());
+                Assert.That(ocmfBody?["ocmf"]?.ToString(),      Does.StartWith("OCMF|"));
+                Assert.That(badAlfen,                           Is.EqualTo(HttpStatusCode.Conflict), alfenBody?.ToString());
+                Assert.That(alfenBody?["error"]?.ToString(),    Does.Contain(Signing.MeterKeyStore.AlfenAlgorithm));
             });
 
         }
@@ -1698,6 +1734,66 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
                 Assert.That(json?["keyId"]?.ToString(),              Is.EqualTo(meter.MetrologicalLog.Signer.KeyId));
                 Assert.That(json?["publicKey"]?.ToString(),          Is.EqualTo(meter.MetrologicalLog.Signer.PublicKeyPem));
 
+            });
+
+        }
+
+        #endregion
+
+
+        #region KeyAndAccountChanges_AreRecordedInTheMetrologicalLogBook()
+
+        /// <summary>
+        /// Creating, promoting or deleting signing keys and changing accounts
+        /// are security-relevant actions and end up in the signed metrological
+        /// log book on disk.
+        /// </summary>
+        [Test]
+        public async Task KeyAndAccountChanges_AreRecordedInTheMetrologicalLogBook()
+        {
+
+            using var administrator = await SignInAsAdministrator();
+
+            var (createdKeyStatus, createdKey) = await administrator.Call(HttpMethod.Post, "api/v1/keys", new { algorithm = "Ed25519", note = "audit test" });
+            Assert.That(createdKeyStatus, Is.EqualTo(HttpStatusCode.Created));
+            var keyId = createdKey!["keyId"]!.ToString();
+
+            var (defaultStatus, _) = await administrator.Call(HttpMethod.Put,    $"api/v1/keys/{keyId}/default");
+            var (deleteKeyStatus, _) = await administrator.Call(HttpMethod.Delete, $"api/v1/keys/{keyId}");
+
+            var (createdAccStatus, _) = await administrator.Call(HttpMethod.Post,   "api/v1/accounts",            new { userId = "auditee", role = "viewer" });
+            var (roleStatus, _)       = await administrator.Call(HttpMethod.Put,    "api/v1/accounts/auditee/role",     new { role = "guest" });
+            var (pwStatus, _)         = await administrator.Call(HttpMethod.Put,    "api/v1/accounts/auditee/password", new { });
+            var (delAccStatus, _)     = await administrator.Call(HttpMethod.Delete, "api/v1/accounts/auditee");
+
+            Assert.Multiple(() => {
+                Assert.That(defaultStatus,    Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(deleteKeyStatus,  Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(createdAccStatus, Is.EqualTo(HttpStatusCode.Created));
+                Assert.That(roleStatus,       Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(pwStatus,         Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(delAccStatus,     Is.EqualTo(HttpStatusCode.OK));
+            });
+
+            static String ReadShared(String Path)
+            {
+                using var stream = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var reader = new StreamReader(stream);
+                return reader.ReadToEnd();
+            }
+
+            var logBookText  = String.Join("\n", Directory.GetFiles(meter!.MetrologicalLog!.Path, "meter-*.jsonl").Select(ReadShared));
+            var verification = meter.MetrologicalLog.Verify();
+
+            Assert.Multiple(() => {
+                Assert.That(verification.IsIntact, Is.True, verification.FirstProblem);
+                Assert.That(logBookText, Does.Contain($"made a new signing key '{keyId}'"));
+                Assert.That(logBookText, Does.Contain($"made '{keyId}' the signing identity"));
+                Assert.That(logBookText, Does.Contain($"removed the signing key '{keyId}'"));
+                Assert.That(logBookText, Does.Contain("made the account 'auditee'"));
+                Assert.That(logBookText, Does.Contain("made 'auditee' a guest"));
+                Assert.That(logBookText, Does.Contain("gave 'auditee' a new password"));
+                Assert.That(logBookText, Does.Contain("removed the account 'auditee'"));
             });
 
         }

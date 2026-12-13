@@ -27,6 +27,8 @@ using org.GraphDefined.Vanaheimr.Hermod.HTTP;
 using cloud.charging.open.protocols.WWCP.Node.Web;
 using org.GraphDefined.Vanaheimr.Hermod.Mail;
 
+using LogLevel = cloud.charging.open.protocols.WWCP.Node.Logging.LogLevel;
+
 #endregion
 
 namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
@@ -51,6 +53,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
     /// </remarks>
     public partial class MeterHTTPAPI
     {
+
+        private readonly SemaphoreSlim accountMutationGate = new (1, 1);
 
         #region (private) RegisterAccountTemplates()
 
@@ -268,7 +272,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
 
             }
 
-            meter.Log.Notice(
+            meter.Log.Metrological(
+                LogLevel.Notice,
                 $"'{user.Id}' made the account '{userId}' {Article(role)} {MeterAccess.TitleOf(role).ToLowerInvariant()}.",
                 "accounts", "web"
             );
@@ -321,59 +326,71 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
                 return ErrorJSON(Request, HTTPStatusCode.BadRequest,
                                  $"A 'role' is required, one of: {String.Join(", ", meter.Roles)}.");
 
-            var held = meter.RolesOf(account);
-            var was  = MeterAccess.Strongest(meter.Access, held);
+            await accountMutationGate.WaitAsync();
 
-            if (held.Count == 1 && String.Equals(was?.Name, role.Name, StringComparison.OrdinalIgnoreCase))
-                return JSONResponse(Request, HTTPStatusCode.OK, AccountJSON(account, user));
-
-            if (!role.IsSystemAdmin &&
-                WouldLeaveNoAdministrator(account))
-                return ErrorJSON(Request, HTTPStatusCode.Conflict, OnlyAdministrator(account));
-
-            if (account is not User person || !TryGetGroup(role, out var group))
-                return ErrorJSON(Request, HTTPStatusCode.InternalServerError, $"'{account.Id}' or the {role.Name} group cannot be changed here.");
-
-            foreach (var old in held)
-                if (TryGetGroup(old, out var oldGroup))
-                    await accounts.RemoveUserFromUserGroup(person, oldGroup, CurrentUserId: user.Id);
-
-            var result = await accounts.AddUserToUserGroup(person, EdgeLabelOf(role), group, CurrentUserId: user.Id);
-
-            if (!result.IsSuccess)
+            try
             {
 
-                // The old roles were taken away a moment ago, so failing here
-                // would leave an account that can sign in and do nothing. Put
-                // back what was there rather than leave that behind.
+                var held = meter.RolesOf(account);
+                var was  = MeterAccess.Strongest(meter.Access, held);
+
+                if (held.Count == 1 && String.Equals(was?.Name, role.Name, StringComparison.OrdinalIgnoreCase))
+                    return JSONResponse(Request, HTTPStatusCode.OK, AccountJSON(account, user));
+
+                if (!role.IsSystemAdmin &&
+                    WouldLeaveNoAdministrator(account))
+                    return ErrorJSON(Request, HTTPStatusCode.Conflict, OnlyAdministrator(account));
+
+                if (account is not User person || !TryGetGroup(role, out var group))
+                    return ErrorJSON(Request, HTTPStatusCode.InternalServerError, $"'{account.Id}' or the {role.Name} group cannot be changed here.");
+
                 foreach (var old in held)
                     if (TryGetGroup(old, out var oldGroup))
-                        await accounts.AddUserToUserGroup(person, EdgeLabelOf(old), oldGroup, CurrentUserId: user.Id);
+                        await accounts.RemoveUserFromUserGroup(person, oldGroup, CurrentUserId: user.Id);
 
-                return ErrorJSON(Request, HTTPStatusCode.BadRequest,
-                                 $"'{account.Id}' could not be made {Article(role)} {MeterAccess.TitleOf(role).ToLowerInvariant()}: " +
-                                 $"{result.ErrorDescription?.FirstText() ?? "no reason given"}");
+                var result = await accounts.AddUserToUserGroup(person, EdgeLabelOf(role), group, CurrentUserId: user.Id);
+
+                if (!result.IsSuccess)
+                {
+
+                    // The old roles were taken away a moment ago, so failing here
+                    // would leave an account that can sign in and do nothing. Put
+                    // back what was there rather than leave that behind.
+                    foreach (var old in held)
+                        if (TryGetGroup(old, out var oldGroup))
+                            await accounts.AddUserToUserGroup(person, EdgeLabelOf(old), oldGroup, CurrentUserId: user.Id);
+
+                    return ErrorJSON(Request, HTTPStatusCode.BadRequest,
+                                     $"'{account.Id}' could not be made {Article(role)} {MeterAccess.TitleOf(role).ToLowerInvariant()}: " +
+                                     $"{result.ErrorDescription?.FirstText() ?? "no reason given"}");
+
+                }
+
+                // What they may do has changed under them, and a browser holding the
+                // old answer of /me would go on showing buttons that now answer 403.
+                // Signing them out is the honest way to say so.
+                accounts.Sessions.RemoveAllForUser(account.Id);
+
+                meter.Log.Metrological(
+                    LogLevel.Notice,
+                    $"'{user.Id}' made '{account.Id}' {Article(role)} {MeterAccess.TitleOf(role).ToLowerInvariant()}" +
+                    (was is not null ? $", who was {Article(was)} {MeterAccess.TitleOf(was).ToLowerInvariant()}." : "."),
+                    "accounts", "web"
+                );
+
+                return JSONResponse(Request, HTTPStatusCode.OK,
+                           AccountJSON(
+                               accounts.TryGetUser(account.Id, out var stored) && stored is not null
+                                   ? stored
+                                   : account,
+                               user
+                           ));
 
             }
-
-            // What they may do has changed under them, and a browser holding the
-            // old answer of /me would go on showing buttons that now answer 403.
-            // Signing them out is the honest way to say so.
-            accounts.Sessions.RemoveAllForUser(account.Id);
-
-            meter.Log.Notice(
-                $"'{user.Id}' made '{account.Id}' {Article(role)} {MeterAccess.TitleOf(role).ToLowerInvariant()}" +
-                (was is not null ? $", who was {Article(was)} {MeterAccess.TitleOf(was).ToLowerInvariant()}." : "."),
-                "accounts", "web"
-            );
-
-            return JSONResponse(Request, HTTPStatusCode.OK,
-                       AccountJSON(
-                           accounts.TryGetUser(account.Id, out var stored) && stored is not null
-                               ? stored
-                               : account,
-                           user
-                       ));
+            finally
+            {
+                accountMutationGate.Release();
+            }
 
         }
 
@@ -439,7 +456,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
 
             accounts.Sessions.RemoveAllForUser(account.Id);
 
-            meter.Log.Notice(
+            meter.Log.Metrological(
+                LogLevel.Notice,
                 $"'{user.Id}' gave '{account.Id}' a new password and ended its sessions.",
                 "accounts", "web"
             );
@@ -467,34 +485,46 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
             if (!TryAuthorize(Request, Permission.Edit(MeterAccess.Accounts), true, out var user, out var refused))
                 return refused;
 
-            if (!TryGetAccount(Request, out var account, out var unknown))
-                return unknown;
+            await accountMutationGate.WaitAsync();
 
-            if (WouldLeaveNoAdministrator(account))
-                return ErrorJSON(Request, HTTPStatusCode.Conflict, OnlyAdministrator(account));
+            try
+            {
 
-            if (!await Remove(account, user))
-                return ErrorJSON(Request, HTTPStatusCode.InternalServerError,
-                                 $"'{account.Id}' could not be removed. It may have lost its roles on this meter already, " +
-                                  "and can then sign in and do nothing until it is either removed or given a role again.");
+                if (!TryGetAccount(Request, out var account, out var unknown))
+                    return unknown;
 
-            meter.Log.Notice(
-                $"'{user.Id}' removed the account '{account.Id}'" +
-                (account.Id == user.Id ? " - their own." : "."),
-                "accounts", "web"
-            );
+                if (WouldLeaveNoAdministrator(account))
+                    return ErrorJSON(Request, HTTPStatusCode.Conflict, OnlyAdministrator(account));
 
-            return JSONResponse(Request, HTTPStatusCode.OK,
-                       new JObject(
+                if (!await Remove(account, user))
+                    return ErrorJSON(Request, HTTPStatusCode.InternalServerError,
+                                     $"'{account.Id}' could not be removed. It may have lost its roles on this meter already, " +
+                                      "and can then sign in and do nothing until it is either removed or given a role again.");
 
-                           new JProperty("removed",  account.Id.ToString()),
+                meter.Log.Metrological(
+                    LogLevel.Notice,
+                    $"'{user.Id}' removed the account '{account.Id}'" +
+                    (account.Id == user.Id ? " - their own." : "."),
+                    "accounts", "web"
+                );
 
-                           // So that a page which has just removed the account it
-                           // is signed in as stops, rather than carrying on with
-                           // a session that belongs to nobody.
-                           new JProperty("wasYou",   account.Id == user.Id)
+                return JSONResponse(Request, HTTPStatusCode.OK,
+                           new JObject(
 
-                       ));
+                               new JProperty("removed",  account.Id.ToString()),
+
+                               // So that a page which has just removed the account it
+                               // is signed in as stops, rather than carrying on with
+                               // a session that belongs to nobody.
+                               new JProperty("wasYou",   account.Id == user.Id)
+
+                           ));
+
+            }
+            finally
+            {
+                accountMutationGate.Release();
+            }
 
         }
 

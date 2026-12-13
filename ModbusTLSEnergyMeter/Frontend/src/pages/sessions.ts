@@ -1,4 +1,4 @@
-import { api, type PublicKeyOut, type SessionState, type SignedMeterValue } from '../api/client';
+import { api, type PublicKeyOut, type SessionState, type SignedMeterValue, type SignedSession } from '../api/client';
 import { auth } from '../auth';
 import { must } from '@node/html';
 import type { Page } from '@node/router';
@@ -82,24 +82,64 @@ export const sessionsPage: Page = {
                                 <tr><td>Started</td><td>${new Date(session.startedAt).toLocaleString()} (${formatSince(session.startedAt)})</td></tr>
                                 <tr><td>At</td><td>${session.startValue} ${session.unit}</td></tr>
                                 <tr><td>Session</td><td><code>${session.sessionId}</code></td></tr>
+                                ${session.stationSessionId ? html`
+                                    <tr><td>Station session</td><td><code>${session.stationSessionId}</code></td></tr>
+                                ` : nothing}
                                 <tr><td>Signed with</td><td><code>${session.keyId}</code></td></tr>
                                 ${session.identification === null ? nothing : html`
                                     <tr><td>Started by</td><td><code>${session.identification}</code></td></tr>
                                 `}
+                                ${session.tariffText ? html`
+                                    <tr><td>Tariff</td><td><code>${session.tariffText}</code></td></tr>
+                                ` : nothing}
                             </table>
                         </div>
+
+                        ${session.tariffChanges && session.tariffChanges.length > 0 ? html`
+                            <h3>Tariff changes (${session.tariffChanges.length})</h3>
+                            <div class="table-scroll">
+                                <table class="kv">
+                                    ${session.tariffChanges.map(change => html`
+                                        <tr>
+                                            <td>${new Date(change.timestamp).toLocaleString()}</td>
+                                            <td>${change.value} ${change.unit}${change.tariffText ? html` - <code>${change.tariffText}</code>` : nothing}</td>
+                                        </tr>
+                                    `)}
+                                </table>
+                            </div>
+                        ` : nothing}
+
+                        ${session.pending ? html`
+                            <p class="hint" id="pending-tariff-change">
+                                Scheduled tariff change at <code>${new Date(session.pending.at).toLocaleString()}</code>${session.pending.tariffText ? html` to <code>${session.pending.tariffText}</code>` : nothing}.
+                            </p>
+                        ` : nothing}
 
                         <p class="hint">
                             The reading it started at stays here until it stops. A start reading handed out on
                             its own is a number saying a meter stood somewhere at some moment, which is not
-                            evidence of anything - what comes back at the end is one document holding both.
+                            evidence of anything - what comes back at the end is one document holding all readings.
                         </p>
 
                         ${mayDrive ? html`
-                            <div class="form-actions">
-                                <button type="button" class="btn primary" id="stop" @click=${stop}>Stop it</button>
-                                <span id="session-error" class="form-error" role="alert"></span>
-                            </div>
+                            <form id="tariff-change-form" class="form-stack" @submit=${recordTariffChange}>
+
+                                <label>New tariff text <span class="muted small">(optional - only when session began with a tariff)</span>
+                                    <input type="text" name="tariffText" placeholder="001;EUR;0;25;0;0" autocomplete="off" />
+                                </label>
+
+                                <label>Scheduled moment <span class="muted small">(optional ISO 8601 UTC, empty for now)</span>
+                                    <input type="text" name="at" placeholder="2026-12-31T22:00:00Z" autocomplete="off" />
+                                </label>
+
+                                <div class="form-actions">
+                                    <button type="submit" class="btn">Record tariff change</button>
+                                    <button type="button" class="btn primary" id="stop" @click=${stop}>Stop it</button>
+                                    <span id="session-error" class="form-error" role="alert"></span>
+                                    <span id="tariff-notice" class="form-notice" role="status"></span>
+                                </div>
+
+                            </form>
                         ` : nothing}
 
                     ` : html`
@@ -128,6 +168,14 @@ export const sessionsPage: Page = {
                                     </select>
                                 </label>
 
+                                <label>Initial tariff text <span class="muted small">(optional)</span>
+                                    <input type="text" name="tariffText" placeholder="001;EUR;0;35;0;0" autocomplete="off" />
+                                </label>
+
+                                <label>Station session ID <span class="muted small">(optional)</span>
+                                    <input type="text" name="stationSessionId" placeholder="station-session-1" autocomplete="off" />
+                                </label>
+
                                 <div class="form-actions">
                                     <button type="submit" class="btn primary">Start a session</button>
                                     <span id="session-error" class="form-error" role="alert"></span>
@@ -145,7 +193,11 @@ export const sessionsPage: Page = {
 
                 </section>
 
-                ${shown === null ? nothing : documentCard(shown)}
+                ${shown !== null
+                      ? documentCard(shown)
+                      : !session && state.last
+                            ? lastSessionCard(state.last)
+                            : nothing}
 
                 <section class="card">
 
@@ -225,6 +277,38 @@ export const sessionsPage: Page = {
         }
 
 
+        function lastSessionCard(last: SignedSession): TemplateResult {
+
+            return html`
+                <section class="card signed" id="last-session">
+
+                    <h2><i class="fa-solid fa-clock-rotate-left"></i> Last signed session: ${last.sessionId}</h2>
+
+                    <p class="hint">
+                        ${last.startValue} to ${last.stopValue} ${last.unit} - ${last.energy_kWh} kWh in all${last.tariffChanges && last.tariffChanges.length > 0 ? `, ${last.tariffChanges.length} tariff change(s)` : ''}.
+                        Kept on disk until the next charging session begins.
+                    </p>
+
+                    <label class="stacked">The document
+                        <textarea class="mono" rows="7" id="last-document" readonly .defaultValue=${last.ocmf}></textarea>
+                    </label>
+
+                    <label class="stacked">The public key to check it with - ${last.encoding}
+                        <textarea class="mono" rows="3" id="last-document-key" readonly .defaultValue=${last.publicKey}></textarea>
+                    </label>
+
+                    <div class="form-actions">
+                        <button type="button" class="btn small" @click=${() => copy('#last-document', '#last-copy-note')}>Copy the document</button>
+                        <button type="button" class="btn small" @click=${() => copy('#last-document-key', '#last-copy-note')}>Copy the key</button>
+                        <span id="last-copy-note" class="form-notice" role="status"></span>
+                    </div>
+
+                </section>
+            `;
+
+        }
+
+
         /** The document or the key shown put away: written down, or not wanted. */
         function putAway(): void {
             shown = null;
@@ -233,10 +317,10 @@ export const sessionsPage: Page = {
 
 
         /** What a text area holds, copied - and said beside the buttons. */
-        function copy(area: string): void {
+        function copy(area: string, noteSelector = '#copy-note'): void {
 
             const text = content.querySelector<HTMLTextAreaElement>(area);
-            const note = must<HTMLElement>(content, '#copy-note');
+            const note = must<HTMLElement>(content, noteSelector);
 
             if (text)
                 void copyText(text.value, text).then(said => { note.textContent = said; });
@@ -259,7 +343,9 @@ export const sessionsPage: Page = {
 
                     const started = await api.signing.start(
                                               field(form, 'identification')     || undefined,
-                                              field(form, 'identificationType') || undefined
+                                              field(form, 'identificationType') || undefined,
+                                              field(form, 'tariffText')         || undefined,
+                                              field(form, 'stationSessionId')   || undefined
                                           );
 
                     shown = {
@@ -273,6 +359,44 @@ export const sessionsPage: Page = {
                     // The session runs: the form it was started with is no
                     // longer on the page, and the one drawn when it stops is
                     // a new one, empty.
+                    await load();
+
+                }
+                catch (problem)
+                {
+                    error.textContent = errorMessage(problem);
+                }
+            })();
+
+        }
+
+
+        function recordTariffChange(event: SubmitEvent): void {
+
+            event.preventDefault();
+
+            const error  = must<HTMLElement>(content, '#session-error');
+            const notice = must<HTMLElement>(content, '#tariff-notice');
+            const form   = event.currentTarget as HTMLFormElement;
+
+            error.textContent  = '';
+            notice.textContent = '';
+
+            void (async () => {
+                try
+                {
+
+                    const result = await api.signing.tariffChange(
+                                             field(form, 'tariffText') || undefined,
+                                             field(form, 'at')         || undefined
+                                         );
+
+                    form.reset();
+
+                    notice.textContent = result.pending
+                                             ? `Scheduled for ${new Date(result.pending.at).toLocaleString()}.`
+                                             : `Recorded at ${result.value} ${result.unit ?? 'kWh'}.`;
+
                     await load();
 
                 }

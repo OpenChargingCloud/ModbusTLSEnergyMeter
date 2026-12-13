@@ -162,20 +162,60 @@ export interface SignedMeterValue {
     publicKey:  PublicKeyOut;
 }
 
-/** The charging session this meter is measuring. */
-export interface ChargingSession {
-    sessionId:       string;
-    startedAt:       string;
-    startValue:      number;
-    unit:            string;
-    keyId:           string;
-    identification:  string | null;
+/** A reading taken inside a charging session where its tariff changed (OCMF TX "T"). */
+export interface TariffChangeReading {
+    timestamp:   string;
+    value:       number;
+    unit:        string;
+    timeSync:    string;
+    tariffText:  string | null;
 }
 
-/** Whether one is running, and which. */
+/** A reading at a change of the tariff commanded for a moment still to come. */
+export interface PendingTariffChange {
+    at:          string;
+    tariffText:  string | null;
+}
+
+/** The charging session this meter is measuring. */
+export interface ChargingSession {
+    sessionId:           string;
+    startedAt:           string;
+    startValue:          number;
+    unit:                string;
+    keyId:               string;
+    identification:      string | null;
+    identificationType?: string | null;
+    chargePointIdType?:  string | null;
+    chargePointId?:      string | null;
+    tariffText?:         string | null;
+    stationSessionId?:   string | null;
+    tariffChanges?:      TariffChangeReading[];
+    pending?:            PendingTariffChange | null;
+}
+
+/** The last charging session that was stopped, kept on disk until the next session begins. */
+export interface SignedSession {
+    sessionId:          string;
+    stationSessionId?:  string | null;
+    startedAt:          string;
+    stoppedAt:          string;
+    startValue:         number;
+    stopValue:          number;
+    energy_kWh:         number;
+    unit:               string;
+    ocmf:               string;
+    keyId:              string;
+    publicKey:          string;
+    encoding:           string;
+    tariffChanges?:     TariffChangeReading[];
+}
+
+/** Whether one is running, which, and the last stopped session until the next begins. */
 export interface SessionState {
     running:  boolean;
     session:  ChargingSession | null;
+    last?:    SignedSession | null;
 }
 
 /** What starting a session answers with. */
@@ -189,14 +229,30 @@ export interface SessionStarted {
 
 /** What stopping it answers with: the whole session as one signed document. */
 export interface SessionStopped {
-    timestamp:   string;
-    sessionId:   string;
-    startValue:  number;
-    stopValue:   number;
-    energy_kWh:  number;
-    unit:        string;
-    ocmf:        string;
-    publicKey:   PublicKeyOut;
+    timestamp:          string;
+    sessionId:          string;
+    stationSessionId?:  string | null;
+    startValue:         number;
+    stopValue:          number;
+    energy_kWh:         number;
+    unit:               string;
+    ocmf:               string;
+    publicKey:          PublicKeyOut;
+}
+
+/** What POST /api/v1/sessions/tariff-change answers with: taken at once, or scheduled for later. */
+export interface TariffChangeResult {
+    sessionId:          string;
+    stationSessionId?:  string | null;
+    /** Present when taken immediately (200 OK). */
+    timestamp?:         string;
+    value?:             number;
+    unit?:              string;
+    timeSync?:          string;
+    tariffText?:        string | null;
+    tariffChanges?:     number;
+    /** Present when scheduled for a future moment (202 Accepted). */
+    pending?:           PendingTariffChange;
 }
 /** Who is signed in to the web interface: every node's answer, and what a meter adds. */
 export interface Me extends NodeMe<Resource> {
@@ -568,24 +624,20 @@ export const api = {
     /** Readings this meter has put its name to, and the sessions they belong to. */
     signing: {
 
-        /** One reading that belongs to no charging session. */
-        value:  (format: 'ocmf' | 'alfen', key?: string) => {
-
-            const query = new URLSearchParams({ format });
-
-            if (key)
-                query.set('key', key);
-
-            return request<SignedMeterValue>('GET', `/signedMeterValues?${query}`);
-
-        },
+        /** One reading that belongs to no charging session (advances the fiscal counter). */
+        value:  (format: 'ocmf' | 'alfen', key?: string) =>
+                    request<SignedMeterValue>('POST', '/signedMeterValues', { format, key }),
 
         session:  ()  => request<SessionState>('GET', '/sessions'),
 
-        start:    (identification?: string, identificationType?: string) =>
-                      request<SessionStarted>('POST', '/sessions/start', { identification, identificationType }),
+        start:    (identification?: string, identificationType?: string, tariffText?: string, stationSessionId?: string) =>
+                      request<SessionStarted>('POST', '/sessions/start', { identification, identificationType, tariffText, stationSessionId }),
 
-        /** Answers with one OCMF document holding both readings. */
+        /** Take a reading inside the running session where its tariff changes, now or at a future ISO-8601 moment. */
+        tariffChange: (tariffText?: string, at?: string, stationSessionId?: string) =>
+                          request<TariffChangeResult>('POST', '/sessions/tariff-change', { tariffText, at, stationSessionId }),
+
+        /** Answers with one OCMF document holding all readings of the session. */
         stop:     ()  => request<SessionStopped>('POST', '/sessions/stop', {})
 
     },

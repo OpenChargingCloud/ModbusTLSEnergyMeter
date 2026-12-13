@@ -126,8 +126,10 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
         /// <summary>
         /// The server of what reads this meter over a WebSocket or over SSH:
         /// its port, logins, accepted chains and door.
+        /// Hides <see cref="WWCPNode.MeterReaders"/>, which holds meters a node
+        /// reads as a client rather than the server that serves this meter.
         /// </summary>
-        public StreamServer                    MeterReaders
+        public new StreamServer                MeterReaders
             => readers;
 
         /// <summary>

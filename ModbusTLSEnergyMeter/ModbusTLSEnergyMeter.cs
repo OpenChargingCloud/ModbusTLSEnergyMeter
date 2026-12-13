@@ -726,7 +726,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
             // certificates, nobody issues them, and they outlive every
             // certificate this meter will ever show.
             this.signingKeys         = new MeterKeyStore   (Path.Combine(this.DataPath, "keys"),                 this.TimeProvider);
-            this.sessions            = new ChargingSessions(Path.Combine(this.DataPath, "sessions"),             this.TimeProvider);
+            this.sessions            = new ChargingSessions(Path.Combine(this.DataPath, "sessions"),             this.TimeProvider,
+                                                            problem => this.Log.Warning(problem, "sessions"));
 
             // Who a charging station is talking to and who a browser is talking
             // to is a change of what the meter is known by, and so the log
@@ -1069,6 +1070,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS
 
                     frontend.          Dispose();
                     device.            Dispose();
+                    loggerFactory.     Dispose();
                     startupCertificate.Dispose();
                     ClientCA.          Dispose();
                     cts.               Dispose();

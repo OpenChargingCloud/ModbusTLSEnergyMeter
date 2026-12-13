@@ -752,6 +752,82 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
 
         #endregion
 
+        #region StoppingWithAMissingKey_LeavesTheSessionRunning()
+
+        /// <summary>
+        /// Stopping a session whose signing key is gone refuses the stop and
+        /// leaves the session running rather than losing it.
+        /// </summary>
+        [Test]
+        public async Task StoppingWithAMissingKey_LeavesTheSessionRunning()
+        {
+
+            var keysPath     = Path.Combine(workingDirectory!, "keys");
+            var sessionsPath = Path.Combine(workingDirectory!, "sessions");
+
+            var keys         = new MeterKeyStore(keysPath);
+            var first        = keys.EnsureIdentity()!;
+            var second       = keys.Create(MeterKeyStore.DefaultAlgorithm, "spare");
+
+            var sessions     = new ChargingSessions(sessionsPath);
+            var wh           = 10_000m;
+
+            using var signer = new SessionSigner(
+                                   sessions,
+                                   keys,
+                                   () => Task.FromResult(wh),
+                                   () => new MeterDescription("meter-test-001", "1.0.0", "DemoMeter-3P"),
+                                   () => true,
+                                   () => { }
+                               );
+
+            var started = await signer.Start(SessionParameters.Nothing, first);
+            Assert.That(started.Value, Is.Not.Null);
+
+            // Remove the key that started the session (possible because a second key exists).
+            Assert.That(keys.TryRemove(first.Id, out var removeError), Is.True, removeError);
+
+            wh = 15_000m;
+            var stopped = await signer.Stop();
+
+            Assert.Multiple(() => {
+                Assert.That(stopped.Value,          Is.Null);
+                Assert.That(stopped.Refusal?.Kind,  Is.EqualTo(SessionRefusalKind.NoKey));
+                Assert.That(sessions.Current,       Is.Not.Null, "a refused stop must leave the session running");
+                Assert.That(sessions.Current!.Id,   Is.EqualTo(started.Value!.Session.Id));
+                Assert.That(new ChargingSessions(sessionsPath).Current?.Id, Is.EqualTo(started.Value.Session.Id),
+                            "and still on disk for a restart");
+            });
+
+        }
+
+        #endregion
+
+        #region ConcurrentEnsureIdentity_CreatesOnlyOneKey()
+
+        /// <summary>
+        /// Two callers asking for the initial identity at the same time end up
+        /// with exactly one key on disk.
+        /// </summary>
+        [Test]
+        public async Task ConcurrentEnsureIdentity_CreatesOnlyOneKey()
+        {
+
+            var path  = Path.Combine(workingDirectory!, "concurrent-keys");
+            var store = new MeterKeyStore(path);
+
+            var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(store.EnsureIdentity)));
+
+            Assert.Multiple(() => {
+                Assert.That(results.Count(key => key is not null), Is.EqualTo(1));
+                Assert.That(store.Keys.Count(),                    Is.EqualTo(1));
+                Assert.That(new MeterKeyStore(path).Keys.Count(),  Is.EqualTo(1));
+            });
+
+        }
+
+        #endregion
+
         #region (private) Helpers
 
         /// <summary>

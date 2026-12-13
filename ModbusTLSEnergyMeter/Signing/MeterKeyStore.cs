@@ -24,6 +24,7 @@ using System.Security.Cryptography;
 using Newtonsoft.Json.Linq;
 
 using cloud.charging.open.chargy.Crypto;
+using cloud.charging.open.protocols.WWCP.Node;
 
 #endregion
 
@@ -161,7 +162,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
 
             try
             {
-                Directory.CreateDirectory(this.Path);
+                OwnerOnly.Directory(this.Path);
                 Reload();
             }
             catch (Exception e)
@@ -202,15 +203,19 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         public MeterKey? EnsureIdentity()
         {
 
+            MeterKey key;
+
             lock (cacheLock)
             {
+
                 if (keys.Count > 0)
                     return null;
+
+                key = CreateLocked(DefaultAlgorithm, "the identity of this meter, made at its first start");
+
             }
 
-            var key = Create(DefaultAlgorithm, "the identity of this meter, made at its first start");
-
-            SetDefault(key.Id, out _);
+            OnChanged?.Invoke(key, "made");
 
             return key;
 
@@ -230,6 +235,21 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                                String?  Note   = null)
         {
 
+            MeterKey key;
+
+            lock (cacheLock)
+                key = CreateLocked(Algorithm, Note);
+
+            OnChanged?.Invoke(key, "made");
+
+            return key;
+
+        }
+
+        private MeterKey CreateLocked(String   Algorithm,
+                                      String?  Note)
+        {
+
             var suite = SuiteFor(Algorithm)
                             ?? throw new ArgumentException($"Unknown signature algorithm '{Algorithm}'!", nameof(Algorithm));
 
@@ -237,24 +257,16 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
             var id    = NewId(now);
             var pair  = suite.GenerateKeyPair();
 
-            var key   = new MeterKey(id, Algorithm, now, pair.PublicKey, pair.PrivateKey, Note);
+            var key   = new MeterKey(id, Algorithm, now, pair.PublicKey, pair.PrivateKey, Note) {
+                            // The first key of an empty store is the identity by default:
+                            // a store with keys in it and none of them the identity is a
+                            // meter that cannot sign anything.
+                            IsDefault = !keys.Values.Any(candidate => candidate.IsDefault)
+                        };
 
             Write(key);
 
-            lock (cacheLock)
-            {
-
-                keys[id] = key;
-
-                // The first key of an empty store is the identity by default:
-                // a store with keys in it and none of them the identity is a
-                // meter that cannot sign anything.
-                if (!keys.Values.Any(candidate => candidate.IsDefault))
-                    key.IsDefault = true;
-
-            }
-
-            OnChanged?.Invoke(key, "made");
+            keys[id] = key;
 
             return key;
 
@@ -284,12 +296,16 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                 }
 
                 foreach (var key in keys.Values)
-                    key.IsDefault = key.Id == Id;
+                {
+                    var shouldBeDefault = key.Id == Id;
+                    if (key.IsDefault != shouldBeDefault)
+                    {
+                        key.IsDefault = shouldBeDefault;
+                        Write(key);
+                    }
+                }
 
             }
-
-            foreach (var key in Keys)
-                Write(key);
 
             Error = null;
             OnChanged?.Invoke(chosen, "made the identity");
@@ -448,10 +464,11 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                 Convert.ToHexString(Key.PrivateKey)
             );
 
-            File.WriteAllText(
-                System.IO.Path.Combine(directory, "meta.json"),
-                Key.MetadataJSON().ToString()
-            );
+            var metaPath      = System.IO.Path.Combine(directory, "meta.json");
+            var metaTemporary = metaPath + ".new";
+
+            File.WriteAllText(metaTemporary, Key.MetadataJSON().ToString());
+            File.Move(metaTemporary, metaPath, overwrite: true);
 
         }
 
@@ -520,23 +537,6 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
 
         #region (private static) helpers
 
-        /// <summary>
-        /// A timestamp out of JSON, read from its text.
-        /// </summary>
-        /// <remarks>
-        /// Not <c>Value&lt;DateTimeOffset&gt;()</c>: Newtonsoft may already have
-        /// turned the string into a <c>DateTime</c> while parsing, and asking
-        /// such a token for a DateTimeOffset throws - which would drop the key
-        /// and leave a restarted meter unable to check what it had signed.
-        /// </remarks>
-        private static DateTimeOffset Moment(JToken? Token)
-
-            => Token is not null &&
-               DateTimeOffset.TryParse(Token.ToString(), null,
-                                       System.Globalization.DateTimeStyles.RoundtripKind, out var moment)
-                   ? moment
-                   : DateTimeOffset.MinValue;
-
         private String NewId(DateTimeOffset Now)
 
             => $"{Now:yyyyMMdd-HHmmss}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant()}";
@@ -547,9 +547,21 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         private static void WritePrivateFile(String Path, String Content)
         {
 
-            File.WriteAllText(Path, Content);
+            var options = new FileStreamOptions {
+                              Mode    = FileMode.Create,
+                              Access  = FileAccess.Write,
+                              Share   = FileShare.None
+                          };
 
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+            using (var writer = new StreamWriter(Path, options))
+                writer.Write(Content);
+
+            if (OperatingSystem.IsWindows())
+                OwnerOnly.File(Path);
+            else
                 File.SetUnixFileMode(Path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 
         }

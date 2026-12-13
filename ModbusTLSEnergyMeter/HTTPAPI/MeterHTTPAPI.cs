@@ -452,7 +452,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
                 return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.InternalServerError,
                                                  "The reset register refused the write."));
 
-            meter.Log.Warning($"'{user.Id}' cleared the energy counters of this meter.", "meter", "web");
+            meter.Log.Metrological(LogLevel.Warning, $"'{user.Id}' cleared the energy counters of this meter.", "meter", "web");
 
             var registers = meter.Device.ReadHolding(SunSpecMeterMap.BaseAddress, SunSpecMeterMap.RegisterCount);
 
@@ -533,24 +533,22 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
         /// check the signatures themselves, and the head to compare against
         /// whatever they wrote down last time.
         /// </remarks>
-        private Task<HTTPResponse> GetLogVerification(HTTPRequest Request)
+        private async Task<HTTPResponse> GetLogVerification(HTTPRequest Request)
         {
 
             if (!TryAuthorize(Request, Permission.Read(MeterAccess.Log), false, out var user, out var refused))
-                return Task.FromResult(refused);
+                return refused;
 
             var store = meter.MetrologicalLog;
 
             if (store is null)
-                return Task.FromResult(
-                           JSONResponse(Request, HTTPStatusCode.OK,
-                               new JObject(
-                                   new JProperty("persisted",  false),
-                                   new JProperty("why",        "This meter writes no log files, and so keeps no log book to check.")
-                               ))
-                       );
+                return JSONResponse(Request, HTTPStatusCode.OK,
+                           new JObject(
+                               new JProperty("persisted",  false),
+                               new JProperty("why",        "This meter writes no log files, and so keeps no log book to check.")
+                           ));
 
-            var result = store.Verify();
+            var result = await Task.Run(() => store.Verify());
 
             meter.Log.Log(
                 result.IsIntact ? LogLevel.Notice : LogLevel.Error,
@@ -560,32 +558,30 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
                 "meter", "log", "web"
             );
 
-            return Task.FromResult(
-                       JSONResponse(Request, HTTPStatusCode.OK,
-                           new JObject(
+            return JSONResponse(Request, HTTPStatusCode.OK,
+                       new JObject(
 
-                               new JProperty("persisted",     true),
-                               new JProperty("intact",        result.IsIntact),
-                               new JProperty("entries",       result.Entries),
-                               new JProperty("head",          result.Head),
-                               new JProperty("keyId",         result.KeyId),
-                               new JProperty("publicKey",     store.Signer.PublicKeyPem),
-                               new JProperty("path",          store.Path),
-                               new JProperty("keepDays",      store.KeepDays),
-                               new JProperty("metrological",  true),
-                               new JProperty("firstProblem",  result.FirstProblem),
+                           new JProperty("persisted",     true),
+                           new JProperty("intact",        result.IsIntact),
+                           new JProperty("entries",       result.Entries),
+                           new JProperty("head",          result.Head),
+                           new JProperty("keyId",         result.KeyId),
+                           new JProperty("publicKey",     store.Signer.PublicKeyPem),
+                           new JProperty("path",          store.Path),
+                           new JProperty("keepDays",      store.KeepDays),
+                           new JProperty("metrological",  true),
+                           new JProperty("firstProblem",  result.FirstProblem),
 
-                               new JProperty("files",         new JArray(
-                                   result.Files.Select(file => new JObject(
-                                       new JProperty("name",     file.Name),
-                                       new JProperty("entries",  file.Entries),
-                                       new JProperty("intact",   file.IsIntact),
-                                       new JProperty("problem",  file.Problem)
-                                   ))
+                           new JProperty("files",         new JArray(
+                               result.Files.Select(file => new JObject(
+                                   new JProperty("name",     file.Name),
+                                   new JProperty("entries",  file.Entries),
+                                   new JProperty("intact",   file.IsIntact),
+                                   new JProperty("problem",  file.Problem)
                                ))
-
                            ))
-                   );
+
+                       ));
 
         }
 
@@ -667,38 +663,21 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
                    new JProperty("power_W",    Scaled((Int16) Registers[PowerOffset],   PowerSF))
                );
 
-        /// <summary>
-        /// A SunSpec value and its decimal scale factor, as the number it means.
-        /// </summary>
         private static Double Scaled(Int64  Value,
                                      Int16  ScaleFactor)
 
-            => Math.Round(Value * Math.Pow(10, ScaleFactor), Math.Max(0, -ScaleFactor));
+            => SunSpecRegisterDecoder.Scaled(Value, ScaleFactor);
 
-        /// <summary>
-        /// A SunSpec string: ASCII, two characters per register, padded with NUL.
-        /// </summary>
         private static String Text(UInt16[]  Registers,
                                    UInt16    Offset,
                                    Int32     Length)
-        {
 
-            var bytes = new Byte[Length * 2];
-
-            for (var i = 0; i < Length; i++)
-            {
-                bytes[2 * i]     = (Byte) (Registers[Offset + i] >> 8);
-                bytes[2 * i + 1] = (Byte) (Registers[Offset + i] & 0xFF);
-            }
-
-            return Encoding.ASCII.GetString(bytes).TrimEnd('\0', ' ');
-
-        }
+            => SunSpecRegisterDecoder.Text(Registers, Offset, Length);
 
         private static UInt32 UInt32At(UInt16[]  Registers,
                                        UInt16    Offset)
 
-            => ((UInt32) Registers[Offset] << 16) | Registers[Offset + 1];
+            => SunSpecRegisterDecoder.UInt32At(Registers, Offset);
 
         #endregion
 
