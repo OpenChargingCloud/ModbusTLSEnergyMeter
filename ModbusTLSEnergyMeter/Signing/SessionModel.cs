@@ -239,7 +239,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         /// <summary>How many bytes of document follow.</summary>
         public const UInt16  DocumentLength              = 2957;
 
-        /// <summary>The OCMF document of the last session that was stopped.</summary>
+        /// <summary>While a session runs, the OCMF document of the reading it began at, signed on its own; once stopped, the session's document.</summary>
         public const UInt16  Document                    = 2958;
         public const UInt16  DocumentRegisters           = 8192;
 

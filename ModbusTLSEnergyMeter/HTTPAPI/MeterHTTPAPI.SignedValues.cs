@@ -240,10 +240,12 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
         /// <remarks>
         /// Answers with the time and the public key, because those are the two
         /// things whoever will check this session later needs to have from
-        /// before it happened. The reading itself is kept here until the session
-        /// stops: a start reading handed out on its own is a number that says a
-        /// meter stood somewhere at some moment, which is not evidence of
-        /// anything.
+        /// before it happened - and with the reading it began at as an OCMF
+        /// document of its own, for whoever has to rely on where it began
+        /// while it runs: a payment by the step, say. The bare number beside it
+        /// is no evidence of anything; the signed document is. The session's
+        /// document is still the one signed at the stop, with this reading in
+        /// it again.
         /// </remarks>
         private async Task<HTTPResponse> PostSessionStart(HTTPRequest Request)
         {
@@ -286,7 +288,10 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.HTTPAPI
                                // gets this now can check the document that comes
                                // back at the end against a key they were given
                                // before the session began.
-                               new JProperty("publicKey",   MeterPublicKey.ToJSON(key))
+                               new JProperty("publicKey",   MeterPublicKey.ToJSON(key)),
+
+                               // The reading it began at, signed on its own.
+                               new JProperty("ocmf",        session.BeginDocument)
 
                            ));
 

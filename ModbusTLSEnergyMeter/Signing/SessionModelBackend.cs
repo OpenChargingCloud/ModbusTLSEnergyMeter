@@ -520,11 +520,11 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                         return publicKey.Value.Registers[point - SessionModel.PublicKey];
 
                     case SessionModel.DocumentLength:
-                        document ??= Encoded(current is null ? last?.Document : null, SessionModel.DocumentRegisters);
+                        document ??= Encoded(DocumentText(), SessionModel.DocumentRegisters);
                         return (UInt16) document.Value.Bytes;
 
                     case >= SessionModel.Document and < SessionModel.Document + SessionModel.DocumentRegisters:
-                        document ??= Encoded(current is null ? last?.Document : null, SessionModel.DocumentRegisters);
+                        document ??= Encoded(DocumentText(), SessionModel.DocumentRegisters);
                         return document.Value.Registers[point - SessionModel.Document];
 
                     case SessionModel.At:
@@ -580,6 +580,22 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                                        Int32   Index)
 
                 => (UInt16) (Value >> (16 * (Registers - 1 - Index)));
+
+            /// <summary>
+            /// The document of the reading the running session began at, signed
+            /// on its own when it began; the last session's document once it
+            /// was stopped.
+            /// </summary>
+            /// <remarks>
+            /// Which of the two it is, the state says: running or stopped. A
+            /// meter of before the begin documents showed none while a session
+            /// ran, so a station that reads none then is told nothing new.
+            /// </remarks>
+            private String? DocumentText()
+
+                => current is not null
+                       ? current.BeginDocument
+                       : last?.Document;
 
             /// <summary>
             /// The public key the running session will be signed with, or the

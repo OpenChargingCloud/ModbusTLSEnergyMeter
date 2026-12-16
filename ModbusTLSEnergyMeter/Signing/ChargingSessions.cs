@@ -183,6 +183,19 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
         public PendingTariffChange?  Pending       { get; internal set; }
 
         /// <summary>
+        /// The reading it began at, signed on its own when it began: an OCMF
+        /// document with the one reading "B", for whoever has to rely on where
+        /// the session began while it still runs - a payment by the step, say.
+        /// Null where it could not be signed.
+        /// </summary>
+        /// <remarks>
+        /// Not the session's document, which is still the one signed at the
+        /// stop: that holds this reading again, and every one after it, and is
+        /// what the session is billed by.
+        /// </remarks>
+        public String?         BeginDocument       { get; internal set; }
+
+        /// <summary>
         /// The last reading of the session so far: where it began, or the last
         /// reading at a change of the tariff.
         /// </summary>
@@ -240,7 +253,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                    TextOrNull("tariffText",          Parameters.TariffText),
                    TextOrNull("stationSessionId",    Parameters.StationSessionId),
                    new JProperty("tariffChanges",    new JArray(tariffChanges.Select(reading => reading.ToJSON()))),
-                   new JProperty("pending",          Pending?.ToJSON())
+                   new JProperty("pending",          Pending?.ToJSON()),
+                   TextOrNull("beginDocument",       BeginDocument)
                );
 
         /// <summary>
@@ -286,7 +300,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                     session.Add(reading);
                 }
 
-            session.Pending = PendingTariffChange.TryParse(JSON["pending"]);
+            session.Pending       = PendingTariffChange.TryParse(JSON["pending"]);
+            session.BeginDocument = Text(JSON, "beginDocument");
 
             return session;
 
@@ -311,7 +326,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                    TextOrNull("tariffText",          Parameters.TariffText),
                    TextOrNull("stationSessionId",    Parameters.StationSessionId),
                    new JProperty("tariffChanges",    new JArray(tariffChanges.Select(reading => reading.ToJSON()))),
-                   new JProperty("pending",          Pending?.ToJSON())
+                   new JProperty("pending",          Pending?.ToJSON()),
+                   TextOrNull("beginDocument",       BeginDocument)
                );
 
         #endregion
@@ -700,6 +716,34 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                 WriteSession();
 
                 Error    = null;
+                return true;
+
+            }
+
+        }
+
+        #endregion
+
+        #region TrySetBeginDocument(Session, Document)
+
+        /// <summary>
+        /// Keep the document of the reading the given session began at with it,
+        /// on disk - where it is still the one running.
+        /// </summary>
+        public Boolean TrySetBeginDocument(ChargingSession  Session,
+                                           String           Document)
+        {
+
+            lock (countersLock)
+            {
+
+                if (!ReferenceEquals(Current, Session))
+                    return false;
+
+                Current.BeginDocument = Document;
+
+                WriteSession();
+
                 return true;
 
             }

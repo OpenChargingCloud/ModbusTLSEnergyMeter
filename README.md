@@ -785,16 +785,24 @@ curl -b jar -X POST http://127.0.0.1:2351/api/v1/sessions/start -H 'Content-Type
   "sessionId":   "20260916-084818-4e6b7b",
   "startValue":  0.0,
   "unit":        "kWh",
-  "publicKey":   { "publicKey": "3059...", "encoding": "hex", "format": "SubjectPublicKeyInfo" } }
+  "publicKey":   { "publicKey": "3059...", "encoding": "hex", "format": "SubjectPublicKeyInfo" },
+  "ocmf":        "OCMF|{...\"PG\":\"T41\",...\"RD\":[{\"TX\":\"B\",\"RV\":0.0,...}]}|{...}" }
 ```
 
 The public key is the point of answering at all: whoever gets it now can check
 the document that comes back at the end against a key they were given before the
 session began.
 
-The start reading is kept here rather than handed out. A start reading on its
-own is a number saying a meter stood somewhere at some moment, which is not
-evidence of anything.
+The start reading comes as a document of its own, signed when the session began:
+the one reading `"B"`, with who charges, where and on which tariff, and a number
+of its own in `PG`. The bare `startValue` beside it is a number saying a meter
+stood somewhere at some moment, which is not evidence of anything; the signed
+document is. It is for whoever has to rely on where the session began while it
+still runs - a payment by the step, say, that offers the next step only once the
+start is signed, and checks the session's document against it at the end. It is
+not the session's document: that is still the one signed at the stop, below, with
+the start reading in it again. A start reading that cannot be signed leaves
+`ocmf` null and the session begun.
 
 ```bash
 curl -b jar -X POST http://127.0.0.1:2351/api/v1/sessions/stop -H 'Content-Type: application/json' -d '{}'
@@ -905,7 +913,7 @@ Model 64900, its points counted from the register after its length:
 | Point | Registers | | |
 |---:|---:|---|---|
 | 0 | 1 | command | **commanded** - `1` starts a session, `2` stops it, `3` takes a reading at a change of the tariff; reads 0 |
-| 1 | 1 | state | `0` none, `1` running, `2` stopped and its document here |
+| 1 | 1 | state | `0` none, `1` running and the document of its start here, `2` stopped and its document here |
 | 2 | 1 | error | why this connection's last command was refused, `0` when it was not |
 | 3 | 1 | pad | |
 | 4 | 64 | error text | the same in words |
@@ -919,7 +927,7 @@ Model 64900, its points counted from the register after its length:
 | 356 | 1 | public key length | in bytes |
 | 357 | 2600 | public key | hex, as an OCMF reader wants it: a SubjectPublicKeyInfo for ECDSA, the raw key for EdDSA and ML-DSA |
 | 2957 | 1 | document length | in bytes |
-| 2958 | 8192 | document | the OCMF document of the last session that was stopped |
+| 2958 | 8192 | document | while a session runs, the OCMF document of the reading it began at, signed on its own; once it was stopped, the session's one document |
 | 11150 | 2 | at | **commanded** - when a `3` is to take its reading: UTC seconds since 1970, high word first; `0` for at once |
 | 11152 | 2 | pending | when the reading commanded for later is due, in UTC seconds; `0` when none is |
 | 11154 | 1 | tariff changes | how many readings at a change of the tariff the running session, or the stopped one whose document is here, has |
@@ -952,6 +960,10 @@ registers of that connection say why; the state and the document are everybody's
 The document of a stopped session is there, and on disk, until the next session
 begins - a station that reads it a moment after the meter was restarted still
 finds it. Reading it takes as many requests of 125 registers as its length needs.
+While a session runs, the same registers hold the document of the reading it
+began at, [signed on its own](#a-charging-session) - the state says which of the
+two it is. A meter from before these showed no document while a session ran, and
+a station that finds none then has been told nothing new.
 
 The command and the parameters are commanded: a certificate with
 `GridServiceSunSpec` - a charging station's - may begin and end a session, one

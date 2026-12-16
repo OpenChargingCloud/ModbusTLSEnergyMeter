@@ -407,7 +407,7 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
 
             var (none, noSession) = await administrator.Call(HttpMethod.Post, "api/v1/sessions/tariff-change", new { });
 
-            var (started, _)      = await administrator.Call(HttpMethod.Post, "api/v1/sessions/start",
+            var (started, begun)  = await administrator.Call(HttpMethod.Post, "api/v1/sessions/start",
                                                              new { tariffText = "001;EUR;0;35;0;0", stationSessionId = "station-session-9" });
 
             var (forbidden, _)    = await guest.        Call(HttpMethod.Post, "api/v1/sessions/tariff-change", new { });
@@ -428,6 +428,8 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
 
                 Assert.That(none,                                           Is.EqualTo(HttpStatusCode.Conflict), noSession?.ToString());
                 Assert.That(started,                                        Is.EqualTo(HttpStatusCode.Created));
+                Assert.That(begun?["ocmf"]?.ToString(),                     Does.StartWith("OCMF|").And.Contain("\"TX\":\"B\"").And.Not.Contain("\"TX\":\"E\""),
+                            "the reading it began at, signed on its own");
                 Assert.That(forbidden,                                      Is.EqualTo(HttpStatusCode.Forbidden));
                 Assert.That(other,                                          Is.EqualTo(HttpStatusCode.Conflict));
                 Assert.That(badAt,                                          Is.EqualTo(HttpStatusCode.BadRequest));

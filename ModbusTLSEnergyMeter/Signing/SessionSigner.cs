@@ -251,6 +251,30 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Signing
                 // longer stands at.
                 saveCounters();
 
+                // The reading it began at, signed on its own now, for whoever
+                // has to rely on it before the session's document is signed at
+                // the stop. One that cannot be signed leaves the session as it
+                // was before there were such documents: begun, and signed as a
+                // whole at its stop.
+                try
+                {
+
+                    Sessions.TrySetBeginDocument(
+                        session,
+                        OCMFWriter.Build(
+                            Keys,
+                            key,
+                            Payload($"T{Sessions.NextTransaction()}", session.Parameters),
+                            [ Reading(session.StartedAt, session.StartValue, "B") ]
+                        )
+                    );
+
+                }
+                catch (Exception e)
+                {
+                    onMissed($"The reading the charging session '{session.Id}' began at could not be signed on its own: {e.Message}");
+                }
+
                 return SessionAnswer<StartedSession>.Done(new StartedSession(session, key));
 
             }

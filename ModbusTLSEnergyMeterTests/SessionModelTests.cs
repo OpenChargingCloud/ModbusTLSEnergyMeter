@@ -194,10 +194,24 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
 
             Assert.That(await connection.Command(SessionCommand.Start), Is.Null, await connection.ErrorText());
 
+            // While it runs: the reading it began at, signed on its own.
+            var begin     = await connection.Document();
+            var beginKey  = await connection.PublicKey();
+
             await Assert.MultipleAsync(async () => {
                 Assert.That(await connection.State(),             Is.EqualTo(SessionModelState.Running));
                 Assert.That(await connection.CurrentSessionId(),  Is.EqualTo("station-session-1"));
-                Assert.That(await connection.Document(),          Is.Empty, "there is no document while a session runs");
+                Assert.That(Verify(begin, beginKey),              Is.EqualTo(VerificationResult.ValidSignature), begin);
+            });
+
+            var beginPayload = Payload(begin);
+
+            Assert.Multiple(() => {
+                Assert.That(beginPayload["ID"]?.Value<String>(),  Is.EqualTo("DEADBEEF01"));
+                Assert.That(beginPayload["CI"]?.Value<String>(),  Is.EqualTo("DE*GEF*E12345678*1"));
+                Assert.That(beginPayload["TT"]?.Value<String>(),  Is.EqualTo(ATariff));
+                Assert.That(beginPayload["RD"]!.Select(reading => reading["TX"]?.Value<String>()),  Is.EqualTo(new[] { "B" }));
+                Assert.That(beginPayload["RD"]!.Select(reading => reading["RV"]!.Value<Decimal>()), Is.EqualTo(new[] { 12.5m }));
             });
 
             Assert.That(device!.RestoreEnergyCounters(15750, 0, 0), Is.True);
