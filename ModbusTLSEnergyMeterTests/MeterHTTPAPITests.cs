@@ -1355,8 +1355,9 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
 
                 Assert.That(status,                                                               Is.EqualTo(HttpStatusCode.OK));
                 Assert.That(store?["kinds"]?.Children<JProperty>().Select(kind => kind.Name),     Is.EqualTo(new[] { "tlsRoot", "clientRoot", "tlsServer", "tlsIdentity", "tlsServerIdentity" }));
-                Assert.That(store?["listeners"]?.Values<String>(),                                Is.EqualTo(new[] { "modbus", "web", "websocket" }));
-                Assert.That(store?["kinds"]?["tlsServerIdentity"]?["usages"]?.Values<String>(),         Is.EqualTo(new[] { "modbus", "web", "websocket" }), "an identity is told a listener");
+                // "dns-tls": DNS over TLS is every node's ("dns.tls", off unless switched on), and a kind that names its listeners names its listener as well (WWCP_Node 08cbb0a)
+                Assert.That(store?["listeners"]?.Values<String>(),                                Is.EqualTo(new[] { "modbus", "web", "websocket", "dns-tls" }));
+                Assert.That(store?["kinds"]?["tlsServerIdentity"]?["usages"]?.Values<String>(),         Is.EqualTo(new[] { "modbus", "web", "websocket", "dns-tls" }), "an identity is told a listener");
                 Assert.That(store?["kinds"]?["tlsRoot"]?["usages"]?.Values<String>(),             Is.EqualTo(new[] { "dns", "nts", "upstream" }), "a root a service - or the meter in front of which this one stands");
                 Assert.That(store?["kinds"]?["clientRoot"]?["hasUsages"]?.Value<Boolean>(),       Is.True,                               "every kind may be marked");
                 Assert.That(store?["kinds"]?["clientRoot"]?["usages"]?.Values<String>(),          Is.EqualTo(Array.Empty<String>()),     "a client root is offered no uses, the identities' listeners not among them");
