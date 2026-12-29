@@ -17,6 +17,8 @@
 
 #region Usings
 
+using System.Collections.Concurrent;
+
 using Newtonsoft.Json.Linq;
 
 using NUnit.Framework;
@@ -309,10 +311,10 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
         {
 
             var clock = new ManualClock(TenToTen);
-            var taken = new List<String>();
+            var taken = new ConcurrentQueue<String>();
 
             signer!.Dispose();
-            signer = SignerOn(new SunSpecBackendFactory(device!), Path.Combine(workingDirectory!, "sessions"), clock, OnTaken: taken.Add);
+            signer = SignerOn(new SunSpecBackendFactory(device!), Path.Combine(workingDirectory!, "sessions"), clock, OnTaken: taken.Enqueue);
 
             var connection = await StationOn(await ModelBehind(new SunSpecBackendFactory(device!)));
 
@@ -338,7 +340,10 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
             Assert.That(signer.Sessions.Current!.TariffChanges, Is.Empty, "a minute early");
 
             clock.Advance(TimeSpan.FromMinutes(1));
-            await Eventually(() => signer.Sessions.Current!.TariffChanges.Count == 1);
+
+            // The reading is in the session a moment before the log says so,
+            // on the timer's thread: wait for both.
+            await Eventually(() => signer.Sessions.Current!.TariffChanges.Count == 1 && !taken.IsEmpty);
 
             var reading = signer.Sessions.Current!.TariffChanges.Single();
 
@@ -386,10 +391,12 @@ namespace cloud.charging.open.EnergyMeters.ModbusTLS.Tests
             clock.Set(TenToTen.AddMinutes(15));
             Assert.That(device!.RestoreEnergyCounters(13500, 0, 0), Is.True);
 
-            var taken = new List<String>();
-            signer = SignerOn(new SunSpecBackendFactory(device!), path, clock, OnTaken: taken.Add);
+            var taken = new ConcurrentQueue<String>();
+            signer = SignerOn(new SunSpecBackendFactory(device!), path, clock, OnTaken: taken.Enqueue);
 
-            await Eventually(() => signer.Sessions.Current!.TariffChanges.Count == 1);
+            // The reading is in the session a moment before the log says so,
+            // on the timer's thread: wait for both.
+            await Eventually(() => signer.Sessions.Current!.TariffChanges.Count == 1 && !taken.IsEmpty);
 
             var reading = signer.Sessions.Current!.TariffChanges.Single();
 
